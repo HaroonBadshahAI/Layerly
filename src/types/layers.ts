@@ -58,6 +58,8 @@ export interface CleanupOptions {
   tolerance: number;
   /** Soft edge anti-aliasing feather radius (0-3 px) */
   edgeFeather: number;
+  /** Expand (+) or contract (-) foreground mask silhouette in pixels (-4..4) */
+  maskExpand?: number;
   /** Remove enclosed background holes (e.g. inside rings, letters, gaps) */
   punchInteriorHoles: boolean;
   /** Keep enclosed contrasting child elements (e.g. text/icons inside a button) */
@@ -112,9 +114,11 @@ export interface ExtractedLayer {
   restoredMask?: LayerMaskRegion;
   cleanup: CleanupOptions;
   motion: MotionConfig;
-  /** Base64 transparent PNG data URL */
+  /** Transparent PNG data URL or cached ObjectURL */
   previewDataUrl?: string;
 }
+
+export type PersistedLayer = Omit<ExtractedLayer, 'previewDataUrl'>;
 
 export interface CompositionConfig {
   width: number;

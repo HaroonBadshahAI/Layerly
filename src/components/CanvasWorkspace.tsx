@@ -65,6 +65,7 @@ interface CanvasWorkspaceProps {
     strokePoints: Array<{ x: number; y: number }>,
     eraserSize: number
   ) => void;
+  onLockedLayerAttempt?: (layerName: string) => void;
   isProcessing: boolean;
   processingLabel: string;
   onStopAi: () => void;
@@ -125,6 +126,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onExtractSmartBrushSelection,
   onClearSmartBrushSelection,
   onLayerEraseCommit,
+  onLockedLayerAttempt,
   isProcessing,
   processingLabel,
   onStopAi,
@@ -615,6 +617,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }
       }
       if (!targetLayer) return;
+      if (targetLayer.locked) {
+        onLockedLayerAttempt?.(targetLayer.name);
+        return;
+      }
       eraseStrokeRef.current = { layerId: targetLayer.id, points: [pt] };
       setCursorImgPos(pt);
       setIsErasingDragging(true);
@@ -627,6 +633,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       if (hit) {
         e.preventDefault();
         onSelectLayer(hit.id);
+        if (hit.locked) {
+          onLockedLayerAttempt?.(hit.name);
+          return;
+        }
         setActiveInteraction({
           kind: 'move',
           id: hit.id,
@@ -1140,6 +1150,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   const pt = computeImageCoords(e.clientX, e.clientY);
                   const target = pickSmallestContainingLayer(pt.x, pt.y) ?? layer;
                   onSelectLayer(target.id);
+                  if (target.locked) {
+                    onLockedLayerAttempt?.(target.name);
+                    return;
+                  }
                   setActiveInteraction({
                     kind: 'move',
                     id: target.id,
@@ -1153,6 +1167,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     onSelectLayer(layer.id);
+                    return;
+                  }
+                  if (layer.locked) {
+                    onLockedLayerAttempt?.(layer.name);
                     return;
                   }
                   const step = e.shiftKey ? 10 : 2;
@@ -1222,7 +1240,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           />
 
           {/* Selected Layer Resize Handles Overlay */}
-          {toolMode === 'inspect' && selectedLayer && (
+          {toolMode === 'inspect' && selectedLayer && !selectedLayer.locked && (
             <div
               data-testid="selected-layer-handles"
               style={{

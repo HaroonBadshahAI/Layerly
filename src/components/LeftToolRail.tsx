@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   ImagePlus,
+  Lock,
   PanelLeftClose,
   RotateCcw,
   ScanSearch,
@@ -12,6 +13,7 @@ import {
   Sparkles,
   SquareX,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
 import type { ExtractedLayer, ScanFilterMode, SourceImageAsset } from '../types/layers';
@@ -35,6 +37,7 @@ interface LeftToolRailProps {
   selectedLayerId: string | null;
   onSelectLayer: (id: string) => void;
   onToggleVisibility: (id: string) => void;
+  onToggleLock: (id: string) => void;
   onMoveLayerZ: (id: string, direction: 'up' | 'down') => void;
   onDeleteLayer: (id: string) => void;
   onClearAllLayers: () => void;
@@ -65,6 +68,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   selectedLayerId,
   onSelectLayer,
   onToggleVisibility,
+  onToggleLock,
   onMoveLayerZ,
   onDeleteLayer,
   onClearAllLayers,
@@ -329,11 +333,29 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
 
                   <div
                     className={`flex items-center shrink-0 transition-opacity ${
-                      isSelected
+                      isSelected || layer.locked
                         ? 'opacity-100'
                         : 'opacity-40 sm:opacity-0 group-hover:opacity-100 focus-within:opacity-100'
                     }`}
                   >
+                    <button
+                      type="button"
+                      onClick={() => onToggleLock(layer.id)}
+                      aria-label={layer.locked ? `Unlock ${layer.name}` : `Lock ${layer.name}`}
+                      aria-pressed={layer.locked}
+                      title={layer.locked ? 'Unlock layer' : 'Lock layer'}
+                      className={`p-0.5 rounded cursor-pointer ${
+                        layer.locked
+                          ? 'text-amber-600 dark:text-amber-400 hover:text-amber-500'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+                      }`}
+                    >
+                      {layer.locked ? (
+                        <Lock className="w-3 h-3" />
+                      ) : (
+                        <Unlock className="w-3 h-3" />
+                      )}
+                    </button>
                     <button
                       type="button"
                       onClick={() => onMoveLayerZ(layer.id, 'up')}

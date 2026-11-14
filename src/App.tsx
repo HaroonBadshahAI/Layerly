@@ -9,6 +9,7 @@ import type {
   LayerMaskRegion,
   MotionConfig,
   MotionStyleTheme,
+  PersistedLayer,
   PixelBox,
   ScanFilterMode,
   SourceImageAsset,
@@ -18,46 +19,42 @@ import {
   analyzeManualCropBox,
   analyzeSourceToCodeSpec,
   computeLayerOpaqueMaskRegion,
-  computeSmartBrushRagGuideMask,
   downloadDataUrl,
   exportRemotionZipBundle,
-  getSourceEdgeMap,
   loadImageToCanvas,
   normalizedBoxToPixelBox,
   renderLayerRgbaBuffer,
   renderLayerTransparentPng,
-  runLocalShapeScan,
   runLocalSmartSelect,
   type LoadedSourceCanvas,
 } from './utils/canvasProcessor';
-import { classifyGeometry, findDuplicateCroppedLayer } from './utils/segmentation';
+import {
+  classifyGeometry,
+  findDuplicateCroppedLayer,
+  type DetectedRegion,
+} from './utils/segmentation';
 import {
   computeEraserTransferMasks,
   computeInsertZOrderForOuterLayer,
-  computeSmartBrushSelection,
-  createMaskRegionFromFullMask,
   createMaskRegionFromSubMask,
   decodeMaskRegionIntoBox,
   findEnclosedChildLayers,
   maskRegionsEqual,
   mergeMaskRegions,
 } from './utils/layerMasks';
+import { LayerPreviewCache, urlToBase64DataUrl } from './utils/previewCache';
+import { segmentationWorkerClient } from './utils/workerSegmentation';
+import {
+  clearWorkspaceFromIdb,
+  loadWorkspaceFromIdb,
+  saveWorkspaceToIdb,
+  serializeWorkspaceRecord,
+} from './utils/projectStorage';
 import { generateRealCodeFromSpec, type CodeOutputFormat } from './utils/imageToCode';
 import { parseGeminiApiError } from './utils/aiErrors';
 import { exportCompositionToMp4 } from './utils/videoRenderer';
 import { sanitizeLayerFilename } from './utils/remotionCodegen';
-import {
-  canRedo as hasRedo,
-  canUndo as hasUndo,
-  createHistory,
-  pushHistory,
-  redoHistory,
-  replacePresent,
-  resetHistory,
-  undoHistory,
-  type HistoryState,
-  type PushHistoryOptions,
-} from './utils/history';
+import { useStudioHistory } from './hooks/useStudioHistory';
 import { LeftToolRail } from './components/LeftToolRail';
 import { CanvasWorkspace, type CanvasToolMode } from './components/CanvasWorkspace';
 import { RemotionStage } from './components/RemotionStage';
@@ -68,7 +65,7 @@ import { ExportModal } from './components/ExportModal';
 type WorkspaceMode = 'canvas' | 'remotion' | 'code';
 
 interface StudioSnapshot {
-  layers: ExtractedLayer[];
+  layers: PersistedLayer[];
   selectedLayerId: string | null;
   compConfig: CompositionConfig;
   activeSelectionMask: LayerMaskRegion | null;
@@ -87,6 +84,7 @@ function cleanupEqual(a: CleanupOptions, b: CleanupOptions): boolean {
   return (
     a.tolerance === b.tolerance &&
     a.edgeFeather === b.edgeFeather &&
+    (a.maskExpand ?? 0) === (b.maskExpand ?? 0) &&
     a.punchInteriorHoles === b.punchInteriorHoles &&
     a.preserveEnclosedChildren === b.preserveEnclosedChildren &&
     a.defringe === b.defringe &&
@@ -112,7 +110,7 @@ function motionEqual(a: MotionConfig, b: MotionConfig): boolean {
   );
 }
 
-function layersEqual(a: ExtractedLayer, b: ExtractedLayer): boolean {
+function layersEqual(a: PersistedLayer, b: PersistedLayer): boolean {
   return (
     a.id === b.id &&
     a.name === b.name &&
@@ -163,7 +161,7 @@ function areSnapshotsEqual(a: StudioSnapshot, b: StudioSnapshot): boolean {
   return true;
 }
 
-function getLayerMaskSet(layer: ExtractedLayer) {
+function getLayerMaskSet(layer: Pick<PersistedLayer, 'isParentBase' | 'selectionMask' | 'erasedMask' | 'restoredMask'>) {
   return {
     isParentBase: layer.isParentBase,
     selectionMask: layer.selectionMask,
@@ -243,86 +241,18 @@ export default function App() {
   const [scanFilter, setScanFilter] = useState<ScanFilterMode>('all');
 
   const [sourceAsset, setSourceAsset] = useState<SourceImageAsset | null>(null);
+  const sourceAssetRef = useRef<SourceImageAsset | null>(null);
+  sourceAssetRef.current = sourceAsset;
   const sourceCanvasRef = useRef<LoadedSourceCanvas | null>(null);
+  const sourceBlobRef = useRef<Blob | undefined>(undefined);
+  const sourceObjectUrlRef = useRef<string | null>(null);
+  const [sourceLoadVersion, setSourceLoadVersion] = useState(0);
 
-  const [history, setHistory] = useState<HistoryState<StudioSnapshot>>(() =>
-    createHistory({
-      layers: [],
-      selectedLayerId: null,
-      compConfig: INITIAL_COMP_CONFIG,
-      activeSelectionMask: null,
-    })
-  );
-  const historyRef = useRef(history);
-  historyRef.current = history;
-
+  const previewCacheRef = useRef<LayerPreviewCache>(new LayerPreviewCache(180));
+  const lastPreviewByIdRef = useRef<Map<string, string>>(new Map());
+  const draggingLayerIdRef = useRef<string | null>(null);
   const dragBaseSnapshotRef = useRef<StudioSnapshot | null>(null);
-
-  const layers = history.present.layers;
-  const selectedLayerId = history.present.selectedLayerId;
-  const compConfig = history.present.compConfig;
-  const activeSelectionMask = history.present.activeSelectionMask;
-  const layersRef = useRef<ExtractedLayer[]>(layers);
-  layersRef.current = layers;
-
-  const canUndo = hasUndo(history);
-  const canRedo = hasRedo(history);
-
-  const commitSnapshot = useCallback(
-    (
-      updater: (curr: StudioSnapshot) => StudioSnapshot,
-      options?: PushHistoryOptions<StudioSnapshot>
-    ) => {
-      setHistory((prev) => {
-        const nextSnap = updater(prev.present);
-        const nextHistory = pushHistory(prev, nextSnap, {
-          areEqual: areSnapshotsEqual,
-          ...options,
-        });
-        historyRef.current = nextHistory;
-        return nextHistory;
-      });
-    },
-    []
-  );
-
-  const previewSnapshot = useCallback(
-    (updater: (curr: StudioSnapshot) => StudioSnapshot) => {
-      setHistory((prev) => {
-        const nextSnap = updater(prev.present);
-        const nextHistory = replacePresent(prev, nextSnap);
-        historyRef.current = nextHistory;
-        return nextHistory;
-      });
-    },
-    []
-  );
-
-  const resetStudioSnapshot = useCallback((nextSnap: StudioSnapshot) => {
-    dragBaseSnapshotRef.current = null;
-    const nextHistory = resetHistory(nextSnap);
-    historyRef.current = nextHistory;
-    setHistory(nextHistory);
-  }, []);
-
-  const setSelectedLayerId = useCallback(
-    (id: string | null) => {
-      previewSnapshot((curr) =>
-        curr.selectedLayerId === id ? curr : { ...curr, selectedLayerId: id }
-      );
-    },
-    [previewSnapshot]
-  );
-
-  const [aiEnabled, setAiEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('layermotion:ai-enabled');
-      return saved === null ? true : saved === 'true';
-    } catch {
-      return true;
-    }
-  });
-  const aiAbortRef = useRef<AbortController | null>(null);
+  const hasHydratedRef = useRef<boolean>(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingLabel, setProcessingLabel] = useState('Scanning layers...');
@@ -342,72 +272,101 @@ export default function App() {
   const [aiGeneratedCode, setAiGeneratedCode] = useState<string | null>(null);
   const [isGeneratingAiCode, setIsGeneratingAiCode] = useState(false);
 
-  const blurIfDisabled = () => {
-    requestAnimationFrame(() => {
-      const el = document.activeElement;
-      if (el instanceof HTMLButtonElement && el.disabled) {
-        el.blur();
-      }
-    });
-  };
-
-  const handleUndo = useCallback(() => {
-    if (!hasUndo(historyRef.current)) return;
+  const handleHistoryJump = useCallback(() => {
     dragBaseSnapshotRef.current = null;
+    draggingLayerIdRef.current = null;
     setRefinementNote(null);
     setInfoBanner(null);
-    setHistory((prev) => {
-      const next = undoHistory(prev);
-      historyRef.current = next;
-      return next;
-    });
-    blurIfDisabled();
   }, []);
 
-  const handleRedo = useCallback(() => {
-    if (!hasRedo(historyRef.current)) return;
-    dragBaseSnapshotRef.current = null;
-    setRefinementNote(null);
-    setInfoBanner(null);
-    setHistory((prev) => {
-      const next = redoHistory(prev);
-      historyRef.current = next;
-      return next;
-    });
-    blurIfDisabled();
-  }, []);
+  const {
+    historyRef,
+    present,
+    canUndo,
+    canRedo,
+    commitSnapshot,
+    previewSnapshot,
+    resetStudioSnapshot: resetHistorySnapshot,
+    replaceWithBasePush,
+    handleUndo,
+    handleRedo,
+  } = useStudioHistory<StudioSnapshot>(
+    {
+      layers: [],
+      selectedLayerId: null,
+      compConfig: INITIAL_COMP_CONFIG,
+      activeSelectionMask: null,
+    },
+    areSnapshotsEqual,
+    handleHistoryJump
+  );
 
-  // Global Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z / Ctrl+Y shortcuts (capture phase so canvas/focus never blocks them)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (target) {
-        const tag = target.tagName;
-        if (target.isContentEditable || tag === 'TEXTAREA') return;
-        if (
-          tag === 'INPUT' &&
-          !['range', 'checkbox', 'radio', 'button', 'file'].includes(
-            (target as HTMLInputElement).type
-          )
-        ) {
-          return;
+  const resetStudioSnapshot = useCallback(
+    (nextSnap: StudioSnapshot) => {
+      dragBaseSnapshotRef.current = null;
+      draggingLayerIdRef.current = null;
+      resetHistorySnapshot(nextSnap);
+    },
+    [resetHistorySnapshot]
+  );
+
+  const setSelectedLayerId = useCallback(
+    (id: string | null) => {
+      previewSnapshot((curr) =>
+        curr.selectedLayerId === id ? curr : { ...curr, selectedLayerId: id }
+      );
+    },
+    [previewSnapshot]
+  );
+
+  const persistedLayers = present.layers;
+  const selectedLayerId = present.selectedLayerId;
+  const compConfig = present.compConfig;
+  const activeSelectionMask = present.activeSelectionMask;
+
+  // Derive render-ready layers with memoized ObjectURL previews (zero Base64 PNG strings stored in Undo history)
+  const layers: ExtractedLayer[] = useMemo(() => {
+    const loaded = sourceCanvasRef.current;
+    const sourceKey = sourceAsset?.id ?? '';
+    const nextMap = new Map<string, string>();
+    const hydrated = persistedLayers.map((layer) => {
+      let previewDataUrl: string | undefined;
+      if (loaded) {
+        if (draggingLayerIdRef.current === layer.id) {
+          previewDataUrl = lastPreviewByIdRef.current.get(layer.id);
+        }
+        if (!previewDataUrl) {
+          previewDataUrl = previewCacheRef.current.getOrRender(
+            sourceKey,
+            loaded,
+            layer
+          );
         }
       }
-
-      const key = e.key.toLowerCase();
-      if (key === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        handleUndo();
-      } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
-        e.preventDefault();
-        handleRedo();
+      if (previewDataUrl) {
+        nextMap.set(layer.id, previewDataUrl);
       }
-    };
+      return {
+        ...layer,
+        previewDataUrl,
+      };
+    });
+    lastPreviewByIdRef.current = nextMap;
+    return hydrated;
+  }, [persistedLayers, sourceAsset?.id, sourceLoadVersion]);
 
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [handleUndo, handleRedo]);
+  const layersRef = useRef<ExtractedLayer[]>(layers);
+  layersRef.current = layers;
+
+  const [aiEnabled, setAiEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('layermotion:ai-enabled');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const aiAbortRef = useRef<AbortController | null>(null);
 
   const buildLayerFromSpec = useCallback(
     (
@@ -429,10 +388,11 @@ export default function App() {
         restoredMask?: LayerMaskRegion;
       },
       startFrame: number
-    ): ExtractedLayer => {
+    ): PersistedLayer => {
       const cleanup: CleanupOptions = {
         tolerance: spec.cleanup?.tolerance ?? 24,
         edgeFeather: spec.cleanup?.edgeFeather ?? 1,
+        maskExpand: spec.cleanup?.maskExpand ?? 0,
         punchInteriorHoles: spec.cleanup?.punchInteriorHoles ?? false,
         preserveEnclosedChildren: spec.cleanup?.preserveEnclosedChildren ?? true,
         defringe: spec.cleanup?.defringe ?? true,
@@ -441,13 +401,6 @@ export default function App() {
         useLocalCropBg: spec.cleanup?.useLocalCropBg,
         preserveMultiColorObject: spec.cleanup?.preserveMultiColorObject,
       };
-      const masks = {
-        isParentBase: spec.isParentBase,
-        selectionMask: spec.selectionMask,
-        erasedMask: spec.erasedMask,
-        restoredMask: spec.restoredMask,
-      };
-      const previewDataUrl = renderLayerTransparentPng(loaded, spec.bbox, cleanup, masks);
 
       return {
         id: nextLayerId(),
@@ -478,7 +431,6 @@ export default function App() {
           loopIntensity: 1,
           exitEffect: 'none',
         },
-        previewDataUrl,
       };
     },
     []
@@ -520,7 +472,8 @@ export default function App() {
       url: string,
       name: string,
       sampleId: string,
-      presetId?: string
+      presetId?: string,
+      sourceBlob?: Blob
     ) => {
       setIsProcessing(true);
       setProcessingLabel('Loading source graphic...');
@@ -531,7 +484,16 @@ export default function App() {
 
       try {
         const loaded = await loadImageToCanvas(url);
+        if (sourceObjectUrlRef.current && sourceObjectUrlRef.current !== url) {
+          URL.revokeObjectURL(sourceObjectUrlRef.current);
+          sourceObjectUrlRef.current = null;
+        }
+        sourceObjectUrlRef.current = url.startsWith('blob:') ? url : null;
+        sourceBlobRef.current = sourceBlob;
         sourceCanvasRef.current = loaded;
+        previewCacheRef.current.clear();
+        lastPreviewByIdRef.current.clear();
+
         setSourceAsset({
           id: sampleId,
           name,
@@ -539,6 +501,10 @@ export default function App() {
           width: loaded.width,
           height: loaded.height,
         });
+        setSourceLoadVersion((v) => v + 1);
+
+        // Pre-sync source buffer & prewarm RAG superpixels in background worker
+        void segmentationWorkerClient.ensureSourceSynced(sampleId, loaded, true);
 
         const nextConfig: CompositionConfig = {
           ...historyRef.current.present.compConfig,
@@ -600,8 +566,8 @@ export default function App() {
             activeSelectionMask: null,
           });
         } else {
-          // Run deterministic shape & object scan for custom uploaded images
-          const detected = runLocalShapeScan(loaded, 38);
+          // Run shape & object scan off the main thread for custom uploaded images
+          const detected = await segmentationWorkerClient.scanShapes(sampleId, loaded, 38);
           const scannedLayers = detected.map((reg, idx) => {
             const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
             return buildLayerFromSpec(
@@ -649,18 +615,119 @@ export default function App() {
     [buildLayerFromSpec, resetStudioSnapshot]
   );
 
-  // Load the uploaded Google Stitch graphic on first mount
+  // Hydrate from IndexedDB auto-save on mount, or load default Google Stitch graphic
   useEffect(() => {
-    void loadSourceUrl(
-      DEFAULT_STITCH_ASSET_URL,
-      'Google Stitch — Build UI with AI',
-      'google-stitch-thumbnail',
-      'google-stitch-thumbnail'
-    );
-  }, [loadSourceUrl]);
+    let cancelled = false;
+    (async () => {
+      const saved = await loadWorkspaceFromIdb();
+      if (cancelled) return;
+
+      if (saved && (saved.sourceBlob || saved.sourceUrl)) {
+        try {
+          const loadUrl = saved.sourceBlob
+            ? URL.createObjectURL(saved.sourceBlob)
+            : saved.sourceUrl!;
+          const loaded = await loadImageToCanvas(loadUrl);
+          if (cancelled) {
+            if (saved.sourceBlob) URL.revokeObjectURL(loadUrl);
+            return;
+          }
+
+          if (sourceObjectUrlRef.current) {
+            URL.revokeObjectURL(sourceObjectUrlRef.current);
+          }
+          sourceObjectUrlRef.current = loadUrl.startsWith('blob:') ? loadUrl : null;
+          sourceBlobRef.current = saved.sourceBlob;
+          sourceCanvasRef.current = loaded;
+          previewCacheRef.current.clear();
+          lastPreviewByIdRef.current.clear();
+
+          setActiveSampleId(saved.activeSampleId);
+          setCodeTheme(saved.codeTheme);
+          setCodeFormat(saved.codeFormat);
+          setSourceAsset({
+            id: saved.activeSampleId,
+            name: saved.sourceName,
+            url: loadUrl,
+            width: loaded.width,
+            height: loaded.height,
+          });
+          setSourceLoadVersion((v) => v + 1);
+          void segmentationWorkerClient.ensureSourceSynced(
+            saved.activeSampleId,
+            loaded,
+            true
+          );
+
+          resetStudioSnapshot({
+            layers: saved.layers,
+            selectedLayerId: saved.selectedLayerId,
+            compConfig: saved.compConfig,
+            activeSelectionMask: saved.activeSelectionMask,
+          });
+          hasHydratedRef.current = true;
+          return;
+        } catch {
+          // Fall through to clean default source if saved blob failed to load
+        }
+      }
+
+      await loadSourceUrl(
+        DEFAULT_STITCH_ASSET_URL,
+        'Google Stitch — Build UI with AI',
+        'google-stitch-thumbnail',
+        'google-stitch-thumbnail'
+      );
+      if (!cancelled) {
+        hasHydratedRef.current = true;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadSourceUrl, resetStudioSnapshot]);
+
+  // Auto-save active workspace (source Blob + semantic layer/mask state) to IndexedDB
+  useEffect(() => {
+    if (!hasHydratedRef.current || !sourceAsset) return;
+
+    const buildRecord = () =>
+      serializeWorkspaceRecord({
+        activeSampleId,
+        sourceName: sourceAsset.name,
+        sourceWidth: sourceAsset.width,
+        sourceHeight: sourceAsset.height,
+        sourceUrl: sourceAsset.url.startsWith('blob:') ? undefined : sourceAsset.url,
+        sourceBlob: sourceBlobRef.current,
+        layers: present.layers,
+        selectedLayerId: present.selectedLayerId,
+        compConfig: present.compConfig,
+        activeSelectionMask: present.activeSelectionMask,
+        codeTheme,
+        codeFormat,
+      });
+
+    const timer = window.setTimeout(() => {
+      void saveWorkspaceToIdb(buildRecord());
+    }, 350);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        void saveWorkspaceToIdb(buildRecord());
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [activeSampleId, sourceAsset, present, codeTheme, codeFormat]);
 
   const handleResetDefaultSource = () => {
     setActiveSampleId('google-stitch-thumbnail');
+    void clearWorkspaceFromIdb();
     void loadSourceUrl(
       DEFAULT_STITCH_ASSET_URL,
       'Google Stitch — Build UI with AI',
@@ -670,37 +737,40 @@ export default function App() {
   };
 
   const handleUploadFile = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setActiveSampleId('custom-upload');
-        void loadSourceUrl(reader.result, file.name, `upload-${Date.now()}`);
-      }
-    };
-    reader.readAsDataURL(file);
+    const objectUrl = URL.createObjectURL(file);
+    const sampleId = `upload-${Date.now()}`;
+    setActiveSampleId(sampleId);
+    void loadSourceUrl(objectUrl, file.name, sampleId, undefined, file);
   };
 
-  const handleQuickShapeScan = () => {
+  const handleQuickShapeScan = async () => {
     const loaded = sourceCanvasRef.current;
-    if (!loaded) return;
+    const asset = sourceAssetRef.current;
+    if (!loaded || !asset) return;
     setErrorBanner(null);
     setInfoBanner(null);
 
-    const detected = runLocalShapeScan(loaded, 38);
+    const detected: DetectedRegion[] = await segmentationWorkerClient.scanShapes(
+      asset.id,
+      loaded,
+      38
+    );
+    if (sourceAssetRef.current?.id !== asset.id) return;
+
     const filtered =
       scanFilter === 'all'
         ? detected
         : detected.filter((r) => r.category === scanFilter);
 
-    const current = layersRef.current;
-    let workingLayers = [...current];
+    const current = historyRef.current.present.layers;
+    let workingLayers: PersistedLayer[] = [...current];
     let maxZ = workingLayers.reduce((m, l) => Math.max(m, l.zIndex), 0);
     const createdIds: string[] = [];
-    let firstExisting: ExtractedLayer | null = null;
+    let firstExisting: PersistedLayer | null = null;
     let skipped = 0;
 
     for (const reg of filtered) {
-      const dup = findDuplicateCroppedLayer(reg.bbox, workingLayers);
+      const dup = findDuplicateCroppedLayer(reg.bbox, workingLayers as ExtractedLayer[]);
       if (dup) {
         skipped += 1;
         if (!firstExisting) firstExisting = dup;
@@ -817,7 +887,7 @@ export default function App() {
       if (!res.ok) {
         if (res.status === 429 || payload.code === 'QUOTA_EXCEEDED') {
           handleToggleAi(false);
-          handleQuickShapeScan();
+          void handleQuickShapeScan();
           setInfoBanner(
             payload.error ||
               'Gemini free-tier quota reached — switched to Local mode and scanned shapes locally.'
@@ -832,11 +902,11 @@ export default function App() {
         throw new Error('AI scan returned zero layers. Try Quick Shape Scan or Smart Select.');
       }
 
-      const current = layersRef.current;
-      let workingLayers = [...current];
+      const current = historyRef.current.present.layers;
+      let workingLayers: PersistedLayer[] = [...current];
       let maxZ = workingLayers.reduce((m, l) => Math.max(m, l.zIndex), 0);
       const createdIds: string[] = [];
-      let firstExisting: ExtractedLayer | null = null;
+      let firstExisting: PersistedLayer | null = null;
       let skipped = 0;
 
       const sortedAiItems = [...aiItems].sort((a, b) => {
@@ -857,7 +927,7 @@ export default function App() {
           loaded.height
         );
 
-        const dup = findDuplicateCroppedLayer(bbox, workingLayers);
+        const dup = findDuplicateCroppedLayer(bbox, workingLayers as ExtractedLayer[]);
         if (dup) {
           skipped += 1;
           if (!firstExisting) firstExisting = dup;
@@ -922,7 +992,7 @@ export default function App() {
       const parsedErr = parseGeminiApiError(err);
       if (parsedErr.code === 'QUOTA_EXCEEDED') {
         handleToggleAi(false);
-        handleQuickShapeScan();
+        void handleQuickShapeScan();
         setInfoBanner(parsedErr.userMessage);
         return;
       }
@@ -939,11 +1009,11 @@ export default function App() {
 
   const findEnclosingParentLayer = (
     childBox: PixelBox,
-    existingLayers: ExtractedLayer[],
+    existingLayers: PersistedLayer[],
     excludeId?: string
-  ): ExtractedLayer | null => {
+  ): PersistedLayer | null => {
     const childArea = Math.max(1, childBox.width * childBox.height);
-    let best: ExtractedLayer | null = null;
+    let best: PersistedLayer | null = null;
     let bestArea = Infinity;
     for (const candidate of existingLayers) {
       if (candidate.id === excludeId || candidate.isParentBase || !candidate.visible) continue;
@@ -965,10 +1035,10 @@ export default function App() {
 
   const carveChildFromParentLayer = (
     loaded: LoadedSourceCanvas,
-    existingLayers: ExtractedLayer[],
-    childLayer: ExtractedLayer,
+    existingLayers: PersistedLayer[],
+    childLayer: PersistedLayer,
     parentId: string
-  ): ExtractedLayer[] => {
+  ): PersistedLayer[] => {
     const { rgba, width, height } = renderLayerRgbaBuffer(
       loaded,
       childLayer.bbox,
@@ -986,35 +1056,22 @@ export default function App() {
       if (layer.id !== parentId) return layer;
       const nextErased = mergeMaskRegions(layer.erasedMask, childRegion, 'union');
       const nextRestored = mergeMaskRegions(layer.restoredMask, childRegion, 'subtract');
-      const nextMasks = {
-        isParentBase: layer.isParentBase,
-        selectionMask: layer.selectionMask,
-        erasedMask: nextErased,
-        restoredMask: nextRestored,
-      };
-      const previewDataUrl = renderLayerTransparentPng(
-        loaded,
-        layer.bbox,
-        layer.cleanup,
-        nextMasks
-      );
       return {
         ...layer,
         erasedMask: nextErased,
         restoredMask: nextRestored,
-        previewDataUrl,
       };
     });
   };
 
   const applyOuterLayerExclusionAndHierarchy = (
     loaded: LoadedSourceCanvas,
-    existingLayers: ExtractedLayer[],
-    createdLayer: ExtractedLayer,
-    enclosingParent: ExtractedLayer | null
+    existingLayers: PersistedLayer[],
+    createdLayer: PersistedLayer,
+    enclosingParent: PersistedLayer | null
   ): {
-    updatedExisting: ExtractedLayer[];
-    finalLayer: ExtractedLayer;
+    updatedExisting: PersistedLayer[];
+    finalLayer: PersistedLayer;
     excludedCount: number;
   } => {
     let updatedExisting = existingLayers;
@@ -1025,7 +1082,7 @@ export default function App() {
 
     const enclosedChildren = findEnclosedChildLayers(
       createdLayer.bbox,
-      updatedExisting,
+      updatedExisting as ExtractedLayer[],
       excludeSet
     );
 
@@ -1045,31 +1102,18 @@ export default function App() {
           excludedUnionRegion,
           'subtract'
         );
-        const nextMasks = {
-          isParentBase: finalLayer.isParentBase,
-          selectionMask: finalLayer.selectionMask,
-          erasedMask: nextErased,
-          restoredMask: nextRestored,
-        };
-        const previewDataUrl = renderLayerTransparentPng(
-          loaded,
-          finalLayer.bbox,
-          finalLayer.cleanup,
-          nextMasks
-        );
         finalLayer = {
           ...finalLayer,
           erasedMask: nextErased,
           restoredMask: nextRestored,
-          previewDataUrl,
         };
       }
 
       const enclosedIds = new Set(enclosedChildren.map((c) => c.id));
       const zPlan = computeInsertZOrderForOuterLayer(
-        updatedExisting,
+        updatedExisting as ExtractedLayer[],
         enclosedChildren,
-        enclosingParent
+        enclosingParent as ExtractedLayer | null
       );
       if (zPlan) {
         finalLayer = { ...finalLayer, zIndex: zPlan.outerZIndex };
@@ -1274,13 +1318,13 @@ export default function App() {
       const refinedCleanup: CleanupOptions = {
         tolerance: 36,
         edgeFeather: 1,
+        maskExpand: 0,
         punchInteriorHoles: sel.punchInteriorHoles,
         preserveEnclosedChildren: sel.preserveEnclosedChildren,
         defringe: true,
         seedPoint: localSeed,
         bgColor: loaded.bgColor,
       };
-      const previewDataUrl = renderLayerTransparentPng(loaded, aiBbox, refinedCleanup);
 
       if (createdId) {
         previewSnapshot((curr) => ({
@@ -1295,7 +1339,6 @@ export default function App() {
                   bbox: aiBbox,
                   cleanup: refinedCleanup,
                   motion: { ...l.motion, preset: sel.preset },
-                  previewDataUrl,
                 }
               : l
           ),
@@ -1401,89 +1444,57 @@ export default function App() {
     }
   };
 
-  const handleSmartBrushCommit = (
+  const handleSmartBrushCommit = async (
     points: Array<{ x: number; y: number }>,
     mode: 'add' | 'subtract',
     brushSize: number,
     autoCompleteObject: boolean
   ) => {
     const loaded = sourceCanvasRef.current;
-    if (!loaded || points.length === 0) return;
+    const asset = sourceAssetRef.current;
+    if (!loaded || !asset || points.length === 0) return;
     setErrorBanner(null);
     setInfoBanner(null);
 
-    const edgeMap = getSourceEdgeMap(loaded);
-    const fullBox: PixelBox = { x: 0, y: 0, width: loaded.width, height: loaded.height };
-    const existingMask = historyRef.current.present.activeSelectionMask
-      ? decodeMaskRegionIntoBox(historyRef.current.present.activeSelectionMask, fullBox)
-      : null;
-
-    let ragGuideMask: Uint8Array | null = null;
-    let excludeMask: Uint8Array | null = null;
+    const existingRegion = historyRef.current.present.activeSelectionMask;
+    const excludeRegions: LayerMaskRegion[] = [];
 
     if (mode === 'add') {
-      if (autoCompleteObject) {
-        ragGuideMask = computeSmartBrushRagGuideMask(loaded, points);
-      }
-
       // Exclude already-cropped layers that are not the active brush stroke target
       const activeLayers = layersRef.current.filter((l) => l.visible && !l.isParentBase);
-      if (activeLayers.length > 0) {
-        for (const layer of activeLayers) {
-          let hitsInLayer = 0;
-          for (const pt of points) {
-            if (
-              pt.x >= layer.bbox.x &&
-              pt.x <= layer.bbox.x + layer.bbox.width &&
-              pt.y >= layer.bbox.y &&
-              pt.y <= layer.bbox.y + layer.bbox.height
-            ) {
-              hitsInLayer += 1;
-            }
+      for (const layer of activeLayers) {
+        let hitsInLayer = 0;
+        for (const pt of points) {
+          if (
+            pt.x >= layer.bbox.x &&
+            pt.x <= layer.bbox.x + layer.bbox.width &&
+            pt.y >= layer.bbox.y &&
+            pt.y <= layer.bbox.y + layer.bbox.height
+          ) {
+            hitsInLayer += 1;
           }
-          if (hitsInLayer >= Math.max(1, Math.ceil(points.length * 0.5))) {
-            continue;
-          }
-          const opaqueRegion = computeLayerOpaqueMaskRegion(loaded, layer);
-          if (!opaqueRegion) continue;
-          const decoded = decodeMaskRegionIntoBox(opaqueRegion, layer.bbox);
-          if (!decoded) continue;
-          if (!excludeMask) excludeMask = new Uint8Array(loaded.width * loaded.height);
-          for (let ly = 0; ly < layer.bbox.height; ly++) {
-            const gy = layer.bbox.y + ly;
-            if (gy < 0 || gy >= loaded.height) continue;
-            for (let lx = 0; lx < layer.bbox.width; lx++) {
-              const gx = layer.bbox.x + lx;
-              if (gx < 0 || gx >= loaded.width) continue;
-              if (decoded[ly * layer.bbox.width + lx]) {
-                excludeMask[gy * loaded.width + gx] = 1;
-              }
-            }
-          }
+        }
+        if (hitsInLayer >= Math.max(1, Math.ceil(points.length * 0.5))) {
+          continue;
+        }
+        const opaqueRegion = computeLayerOpaqueMaskRegion(loaded, layer);
+        if (opaqueRegion) {
+          excludeRegions.push(opaqueRegion);
         }
       }
     }
 
-    const nextFullMask = computeSmartBrushSelection({
-      rgba: loaded.imageData.data,
-      edgeMap,
-      width: loaded.width,
-      height: loaded.height,
+    const nextRegion = await segmentationWorkerClient.computeSmartBrush({
+      sourceKey: asset.id,
+      loaded,
       points,
-      brushSize,
       mode,
-      existingMask,
+      brushSize,
       autoCompleteObject,
-      ragGuideMask,
-      excludeMask,
-      canvasBgColor: loaded.bgColor,
+      existingRegion,
+      excludeRegions,
     });
-
-    const nextRegion = createMaskRegionFromFullMask(
-      nextFullMask,
-      loaded.width,
-      loaded.height
-    ) ?? null;
+    if (sourceAssetRef.current?.id !== asset.id) return;
 
     commitSnapshot((curr) => ({
       ...curr,
@@ -1513,7 +1524,7 @@ export default function App() {
       : { category: 'object' as const, shape: 'organic' as const };
 
     const maxZ = layersRef.current.reduce((m, l) => Math.max(m, l.zIndex), 0);
-    const enclosingParent = findEnclosingParentLayer(bbox, layersRef.current);
+    const enclosingParent = findEnclosingParentLayer(bbox, historyRef.current.present.layers);
     const labelShape = geo.shape.charAt(0).toUpperCase() + geo.shape.slice(1);
 
     const created = buildLayerFromSpec(
@@ -1531,6 +1542,7 @@ export default function App() {
         cleanup: {
           tolerance: 0,
           edgeFeather: 1,
+          maskExpand: 0,
           punchInteriorHoles: false,
           preserveEnclosedChildren: true,
           defringe: true,
@@ -1565,6 +1577,24 @@ export default function App() {
     }
   };
 
+  const handleToggleLock = useCallback(
+    (id: string) => {
+      commitSnapshot((curr) => ({
+        ...curr,
+        layers: curr.layers.map((l) =>
+          l.id === id ? { ...l, locked: !l.locked } : l
+        ),
+      }));
+    },
+    [commitSnapshot]
+  );
+
+  const handleLockedLayerAttempt = useCallback((layerName: string) => {
+    setInfoBanner(
+      `"${layerName}" is locked — unlock it in the Layers panel or Inspector to move, clean, or erase.`
+    );
+  }, []);
+
   const handleLayerEraseCommit = (
     layerId: string,
     strokePoints: Array<{ x: number; y: number }>,
@@ -1573,9 +1603,13 @@ export default function App() {
     const loaded = sourceCanvasRef.current;
     if (!loaded || strokePoints.length === 0) return;
 
-    const currentLayers = layersRef.current;
+    const currentLayers = historyRef.current.present.layers;
     const targetLayer = currentLayers.find((l) => l.id === layerId);
     if (!targetLayer) return;
+    if (targetLayer.locked) {
+      handleLockedLayerAttempt(targetLayer.name);
+      return;
+    }
 
     setErrorBanner(null);
     setInfoBanner(null);
@@ -1588,7 +1622,7 @@ export default function App() {
     );
 
     // Resolve parent layer: explicit parent -> enclosing/base layer -> create Parent Base Layer
-    let parentLayer: ExtractedLayer | undefined = targetLayer.parentLayerId
+    let parentLayer: PersistedLayer | undefined = targetLayer.parentLayerId
       ? currentLayers.find(
           (l) => l.id === targetLayer.parentLayerId && l.id !== targetLayer.id
         )
@@ -1616,33 +1650,8 @@ export default function App() {
       return;
     }
 
-    const nextTargetMasks = {
-      isParentBase: targetLayer.isParentBase,
-      selectionMask: targetLayer.selectionMask,
-      erasedMask: transfer.nextTargetErasedMask,
-      restoredMask: transfer.nextTargetRestoredMask,
-    };
-    const nextTargetPreview = renderLayerTransparentPng(
-      loaded,
-      targetLayer.bbox,
-      targetLayer.cleanup,
-      nextTargetMasks
-    );
-
     if (parentLayer) {
       const nextParentBbox = transfer.nextParentBbox ?? parentLayer.bbox;
-      const nextParentMasks = {
-        isParentBase: parentLayer.isParentBase,
-        selectionMask: parentLayer.selectionMask,
-        erasedMask: transfer.nextParentErasedMask,
-        restoredMask: transfer.nextParentRestoredMask,
-      };
-      const nextParentPreview = renderLayerTransparentPng(
-        loaded,
-        nextParentBbox,
-        parentLayer.cleanup,
-        nextParentMasks
-      );
 
       commitSnapshot((curr) => ({
         ...curr,
@@ -1653,7 +1662,6 @@ export default function App() {
               parentLayerId: parentLayer!.id,
               erasedMask: transfer.nextTargetErasedMask,
               restoredMask: transfer.nextTargetRestoredMask,
-              previewDataUrl: nextTargetPreview,
             };
           }
           if (l.id === parentLayer!.id) {
@@ -1662,7 +1670,6 @@ export default function App() {
               bbox: nextParentBbox,
               erasedMask: transfer.nextParentErasedMask,
               restoredMask: transfer.nextParentRestoredMask,
-              previewDataUrl: nextParentPreview,
             };
           }
           return l;
@@ -1680,7 +1687,6 @@ export default function App() {
                 ...l,
                 erasedMask: transfer.nextTargetErasedMask,
                 restoredMask: transfer.nextTargetRestoredMask,
-                previewDataUrl: nextTargetPreview,
               }
             : l
         ),
@@ -1704,6 +1710,7 @@ export default function App() {
         cleanup: {
           tolerance: 0,
           edgeFeather: 0,
+          maskExpand: 0,
           punchInteriorHoles: false,
           preserveEnclosedChildren: true,
           defringe: false,
@@ -1726,7 +1733,6 @@ export default function App() {
               parentLayerId: parentBaseLayer.id,
               erasedMask: transfer.nextTargetErasedMask,
               restoredMask: transfer.nextTargetRestoredMask,
-              previewDataUrl: nextTargetPreview,
             };
           }
           return { ...l, zIndex: bumpedZ };
@@ -1736,9 +1742,14 @@ export default function App() {
   };
 
   const handleUpdateLayerBox = (id: string, bbox: PixelBox, commit = true) => {
-    const loaded = sourceCanvasRef.current;
+    const existing = historyRef.current.present.layers.find((l) => l.id === id);
+    if (existing?.locked) {
+      handleLockedLayerAttempt(existing.name);
+      return;
+    }
 
     if (!commit) {
+      draggingLayerIdRef.current = id;
       if (dragBaseSnapshotRef.current === null) {
         dragBaseSnapshotRef.current = historyRef.current.present;
       }
@@ -1751,6 +1762,7 @@ export default function App() {
       return;
     }
 
+    draggingLayerIdRef.current = null;
     const baseSnap = dragBaseSnapshotRef.current;
     dragBaseSnapshotRef.current = null;
 
@@ -1763,25 +1775,16 @@ export default function App() {
         origLayer.bbox.width !== bbox.width ||
         origLayer.bbox.height !== bbox.height;
 
-      const updatedLayers = baseSnap.layers.map((layer) => {
-        if (layer.id !== id) return layer;
-        const previewDataUrl = loaded
-          ? renderLayerTransparentPng(loaded, bbox, layer.cleanup, getLayerMaskSet(layer))
-          : layer.previewDataUrl;
-        return { ...layer, bbox, previewDataUrl };
-      });
+      const updatedLayers = baseSnap.layers.map((layer) =>
+        layer.id === id ? { ...layer, bbox } : layer
+      );
       const nextSnap: StudioSnapshot = {
         ...baseSnap,
         layers: updatedLayers,
       };
 
       if (changed) {
-        setHistory((prev) => {
-          const restored = { ...prev, present: baseSnap };
-          const pushed = pushHistory(restored, nextSnap, { areEqual: areSnapshotsEqual });
-          historyRef.current = pushed;
-          return pushed;
-        });
+        replaceWithBasePush(baseSnap, nextSnap);
       } else {
         previewSnapshot(() => nextSnap);
       }
@@ -1792,13 +1795,9 @@ export default function App() {
     commitSnapshot(
       (curr) => ({
         ...curr,
-        layers: curr.layers.map((layer) => {
-          if (layer.id !== id) return layer;
-          const previewDataUrl = loaded
-            ? renderLayerTransparentPng(loaded, bbox, layer.cleanup, getLayerMaskSet(layer))
-            : layer.previewDataUrl;
-          return { ...layer, bbox, previewDataUrl };
-        }),
+        layers: curr.layers.map((layer) =>
+          layer.id === id ? { ...layer, bbox } : layer
+        ),
       }),
       { coalesceKey: `nudge-${id}`, coalesceWindowMs: 450 }
     );
@@ -1826,19 +1825,20 @@ export default function App() {
   );
 
   const handleUpdateCleanup = (id: string, patch: Partial<CleanupOptions>) => {
-    const loaded = sourceCanvasRef.current;
+    const target = historyRef.current.present.layers.find((l) => l.id === id);
+    if (target?.locked) {
+      handleLockedLayerAttempt(target.name);
+      return;
+    }
     const keys = Object.keys(patch).sort().join(',');
     commitSnapshot(
       (curr) => ({
         ...curr,
-        layers: curr.layers.map((layer) => {
-          if (layer.id !== id) return layer;
-          const nextCleanup = { ...layer.cleanup, ...patch };
-          const previewDataUrl = loaded
-            ? renderLayerTransparentPng(loaded, layer.bbox, nextCleanup, getLayerMaskSet(layer))
-            : layer.previewDataUrl;
-          return { ...layer, cleanup: nextCleanup, previewDataUrl };
-        }),
+        layers: curr.layers.map((layer) =>
+          layer.id === id
+            ? { ...layer, cleanup: { ...layer.cleanup, ...patch } }
+            : layer
+        ),
       }),
       { coalesceKey: `cleanup-${id}-${keys}`, coalesceWindowMs: 500 }
     );
@@ -1862,11 +1862,12 @@ export default function App() {
     setErrorBanner(null);
 
     try {
+      const cropDataUrl = await urlToBase64DataUrl(layer.previewDataUrl);
       const res = await fetch('/api/ai/refine-layer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          cropDataUrl: layer.previewDataUrl,
+          cropDataUrl,
           layerName: layer.name,
         }),
         signal: controller.signal,
@@ -1905,12 +1906,6 @@ export default function App() {
         preserveEnclosedChildren: ref.preserveEnclosedChildren,
         defringe: ref.defringe,
       };
-      const previewDataUrl = renderLayerTransparentPng(
-        loaded,
-        layer.bbox,
-        nextCleanup,
-        getLayerMaskSet(layer)
-      );
 
       commitSnapshot((curr) => ({
         ...curr,
@@ -1920,7 +1915,6 @@ export default function App() {
                 ...l,
                 name: ref.suggestedName || l.name,
                 cleanup: nextCleanup,
-                previewDataUrl,
               }
             : l
         ),
@@ -2256,7 +2250,7 @@ export default function App() {
           scanFilter={scanFilter}
           onScanFilterChange={setScanFilter}
           onAiAutoScan={() => void handleAiAutoScan()}
-          onQuickShapeScan={handleQuickShapeScan}
+          onQuickShapeScan={() => void handleQuickShapeScan()}
           isProcessing={isProcessing}
           layers={layers}
           selectedLayerId={selectedLayerId}
@@ -2272,6 +2266,7 @@ export default function App() {
               ),
             }))
           }
+          onToggleLock={handleToggleLock}
           onMoveLayerZ={handleMoveLayerZ}
           onDeleteLayer={(id) => {
             commitSnapshot((curr) => ({
@@ -2319,10 +2314,13 @@ export default function App() {
             onManualBoxCreate={handleManualBoxCreate}
             onUpdateLayerBox={handleUpdateLayerBox}
             activeSelectionMask={activeSelectionMask}
-            onSmartBrushCommit={handleSmartBrushCommit}
+            onSmartBrushCommit={(pts, m, sz, auto) =>
+              void handleSmartBrushCommit(pts, m, sz, auto)
+            }
             onExtractSmartBrushSelection={handleExtractSmartBrushSelection}
             onClearSmartBrushSelection={handleClearSmartBrushSelection}
             onLayerEraseCommit={handleLayerEraseCommit}
+            onLockedLayerAttempt={handleLockedLayerAttempt}
             isProcessing={isProcessing}
             processingLabel={processingLabel}
             onStopAi={handleStopAi}
@@ -2429,6 +2427,7 @@ export default function App() {
                 { coalesceKey: `meta-${id}-${Object.keys(patch).sort().join(',')}` }
               )
             }
+            onToggleLock={handleToggleLock}
             onUpdateCleanup={handleUpdateCleanup}
             onUpdateMotion={(id, patch) =>
               commitSnapshot(

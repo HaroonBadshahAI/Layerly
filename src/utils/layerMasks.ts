@@ -748,6 +748,59 @@ export function computeSmartBrushSelection(params: {
     }
   }
 
+  // Prune stray disconnected specks (<24px) that were not directly touched by the user's brush stroke
+  if (isWholeObjectAdd) {
+    const touchRadSq = (coreRadius + 3) * (coreRadius + 3);
+    const compVisited = new Uint8Array(total);
+    const compQueue = new Int32Array(total);
+
+    for (let i = 0; i < total; i++) {
+      if (strokeMask[i] !== 1 || compVisited[i] === 1) continue;
+      let cHead = 0;
+      let cTail = 0;
+      compVisited[i] = 1;
+      compQueue[cTail++] = i;
+      let touchesStroke = false;
+
+      while (cHead < cTail) {
+        const p = compQueue[cHead++];
+        const px = p % width;
+        const py = (p / width) | 0;
+
+        if (!touchesStroke && cTail <= 24) {
+          for (let k = 0; k < densePts.length; k++) {
+            const dx = px - densePts[k].x;
+            const dy = py - densePts[k].y;
+            if (dx * dx + dy * dy <= touchRadSq) {
+              touchesStroke = true;
+              break;
+            }
+          }
+        }
+
+        const ns = [
+          px > 0 ? p - 1 : -1,
+          px < width - 1 ? p + 1 : -1,
+          py > 0 ? p - width : -1,
+          py < height - 1 ? p + width : -1,
+        ];
+        for (let n = 0; n < 4; n++) {
+          const np = ns[n];
+          if (np >= 0 && strokeMask[np] === 1 && compVisited[np] === 0) {
+            compVisited[np] = 1;
+            compQueue[cTail++] = np;
+          }
+        }
+      }
+
+      if (cTail < 24 && !touchesStroke) {
+        for (let k = 0; k < cTail; k++) {
+          strokeMask[compQueue[k]] = 0;
+        }
+      }
+    }
+  }
+
   for (let i = 0; i < total; i++) {
     if (strokeMask[i]) {
       out[i] = mode === 'add' ? 1 : 0;
@@ -758,9 +811,78 @@ export function computeSmartBrushSelection(params: {
 }
 
 /**
- * Pure RGBA compositing step for an ExtractedLayer's masks (selectionMask, restoredMask, erasedMask).
+ * Expands (deltaPx > 0) or contracts (deltaPx < 0) a binary mask using fast circular-approximated
+ * 1px morphological steps so users can tighten or expand cutout boundaries cleanly.
+ */
+export function morphologicalExpandOrContractMask(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  deltaPx: number
+): Uint8Array {
+  const steps = Math.max(-4, Math.min(4, Math.round(deltaPx)));
+  if (steps === 0 || width <= 0 || height <= 0) {
+    return new Uint8Array(mask);
+  }
+
+  let curr = new Uint8Array(mask);
+  const absSteps = Math.abs(steps);
+  const isDilate = steps > 0;
+
+  for (let s = 0; s < absSteps; s++) {
+    const next = new Uint8Array(curr);
+    // Alternate 4-neighbor and 8-neighbor steps for rounder isotropic expansion/contraction
+    const useDiagonal = s % 2 === 1;
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      for (let x = 0; x < width; x++) {
+        const idx = row + x;
+        if (isDilate) {
+          if (curr[idx]) continue;
+          const hit4 =
+            (x > 0 && curr[idx - 1]) ||
+            (x < width - 1 && curr[idx + 1]) ||
+            (y > 0 && curr[idx - width]) ||
+            (y < height - 1 && curr[idx + width]);
+          const hit8 =
+            useDiagonal &&
+            ((x > 0 && y > 0 && curr[idx - width - 1]) ||
+              (x < width - 1 && y > 0 && curr[idx - width + 1]) ||
+              (x > 0 && y < height - 1 && curr[idx + width - 1]) ||
+              (x < width - 1 && y < height - 1 && curr[idx + width + 1]));
+          if (hit4 || hit8) next[idx] = 1;
+        } else {
+          if (!curr[idx]) continue;
+          const bg4 =
+            x === 0 ||
+            y === 0 ||
+            x === width - 1 ||
+            y === height - 1 ||
+            !curr[idx - 1] ||
+            !curr[idx + 1] ||
+            !curr[idx - width] ||
+            !curr[idx + width];
+          const bg8 =
+            useDiagonal &&
+            ((x > 0 && y > 0 && !curr[idx - width - 1]) ||
+              (x < width - 1 && y > 0 && !curr[idx - width + 1]) ||
+              (x > 0 && y < height - 1 && !curr[idx + width - 1]) ||
+              (x < width - 1 && y < height - 1 && !curr[idx + width + 1]));
+          if (bg4 || bg8) next[idx] = 0;
+        }
+      }
+    }
+    curr = next;
+  }
+
+  return curr;
+}
+
+/**
+ * Pure RGBA compositing step for an ExtractedLayer's masks (selectionMask, restoredMask, erasedMask)
+ * plus optional edgeFeather, defringe, and maskExpand refinement.
  * Guarantees:
- * - Smart Brush selectionMask edges receive clean anti-aliased 1px feathering + color defringing.
+ * - Smart Brush selectionMask edges honor edgeFeather, defringe, and maskExpand controls.
  * - Erased pixels are always transparent (alpha = 0) on this layer.
  * - Restored pixels pull exact original RGBA from sourceCropData at exact coordinates.
  */
@@ -772,6 +894,9 @@ export function applyLayerMasksToRgba(params: {
   selectionMask?: LayerMaskRegion;
   restoredMask?: LayerMaskRegion;
   erasedMask?: LayerMaskRegion;
+  edgeFeather?: number;
+  defringe?: boolean;
+  maskExpand?: number;
 }): Uint8ClampedArray {
   const {
     cleanedCropRgba,
@@ -781,6 +906,9 @@ export function applyLayerMasksToRgba(params: {
     selectionMask,
     restoredMask,
     erasedMask,
+    edgeFeather = 1,
+    defringe = true,
+    maskExpand = 0,
   } = params;
 
   const w = Math.max(0, Math.round(bbox.width));
@@ -789,14 +917,21 @@ export function applyLayerMasksToRgba(params: {
   const out = new Uint8ClampedArray(cleanedCropRgba);
   if (total === 0) return out;
 
+  const clampedFeather = Math.max(0, Math.min(3, Math.round(edgeFeather)));
+  const clampedExpand = Math.max(-4, Math.min(4, Math.round(maskExpand)));
+
   if (isParentBase) {
     // Parent base layer starts transparent and reveals ONLY pixels explicitly restored from child erasures
     for (let i = 0; i < total; i++) {
       out[i * 4 + 3] = 0;
     }
   } else if (selectionMask) {
-    const sel = decodeMaskRegionIntoBox(selectionMask, bbox);
-    if (sel) {
+    const rawSel = decodeMaskRegionIntoBox(selectionMask, bbox);
+    if (rawSel) {
+      const sel =
+        clampedExpand !== 0
+          ? morphologicalExpandOrContractMask(rawSel, w, h, clampedExpand)
+          : rawSel;
       for (let i = 0; i < total; i++) {
         if (!sel[i]) {
           out[i * 4 + 3] = 0;
@@ -807,9 +942,35 @@ export function applyLayerMasksToRgba(params: {
           out[i * 4 + 3] = sourceCropRgba[i * 4 + 3];
         }
       }
-      // Smooth anti-aliased boundary contour + edge defringing so cutouts have crisp clean edges
+      if (clampedFeather > 0) {
+        featherAlphaMask(out, w, h, clampedFeather);
+      }
+      if (defringe) {
+        const localBg = estimateBackgroundColor(sourceCropRgba, w, h);
+        defringeEdges(out, w, h, localBg);
+      }
+    }
+  } else if (clampedExpand !== 0) {
+    const silhouette = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (out[i * 4 + 3] > 24) silhouette[i] = 1;
+    }
+    const adjusted = morphologicalExpandOrContractMask(silhouette, w, h, clampedExpand);
+    for (let i = 0; i < total; i++) {
+      if (!adjusted[i]) {
+        out[i * 4 + 3] = 0;
+      } else if (!silhouette[i] && sourceCropRgba[i * 4 + 3] > 8) {
+        out[i * 4] = sourceCropRgba[i * 4];
+        out[i * 4 + 1] = sourceCropRgba[i * 4 + 1];
+        out[i * 4 + 2] = sourceCropRgba[i * 4 + 2];
+        out[i * 4 + 3] = sourceCropRgba[i * 4 + 3];
+      }
+    }
+    if (clampedFeather > 0) {
+      featherAlphaMask(out, w, h, clampedFeather);
+    }
+    if (defringe) {
       const localBg = estimateBackgroundColor(sourceCropRgba, w, h);
-      featherAlphaMask(out, w, h, 2);
       defringeEdges(out, w, h, localBg);
     }
   }

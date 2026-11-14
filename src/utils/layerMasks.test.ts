@@ -12,6 +12,7 @@ import {
   encodeBinaryMaskToRle,
   findEnclosedChildLayers,
   mergeMaskRegions,
+  morphologicalExpandOrContractMask,
 } from './layerMasks';
 import { buildRagObjectMaskAtPoints, runObjectRagSegmentation } from './segmentation';
 import type { ExtractedLayer } from '../types/layers';
@@ -400,3 +401,129 @@ test('findEnclosedChildLayers and computeInsertZOrderForOuterLayer exclude alrea
   // Pixel on outer banner away from innerPill at global (100, 70) => local (20, 40) remains solid (255)
   assert.equal(outerRendered[(40 * w + 20) * 4 + 3], 255);
 });
+
+test('morphologicalExpandOrContractMask expands and contracts binary masks accurately', () => {
+  const w = 15;
+  const h = 15;
+  const mask = new Uint8Array(w * h);
+  for (let y = 5; y < 10; y++) {
+    for (let x = 5; x < 10; x++) {
+      mask[y * w + x] = 1;
+    }
+  }
+
+  const expanded = morphologicalExpandOrContractMask(mask, w, h, 2);
+  // Original interior remains 1
+  assert.equal(expanded[7 * w + 7], 1);
+  // 2px outside original rect (x=3, y=7) becomes 1
+  assert.equal(expanded[7 * w + 3], 1);
+  // 3px outside original rect (x=2, y=7) stays 0
+  assert.equal(expanded[7 * w + 2], 0);
+
+  const contracted = morphologicalExpandOrContractMask(mask, w, h, -2);
+  // Center (7,7) remains 1
+  assert.equal(contracted[7 * w + 7], 1);
+  // Rim (5,7) and 1px inner ring (6,7) become 0 after -2px erosion
+  assert.equal(contracted[7 * w + 5], 0);
+  assert.equal(contracted[7 * w + 6], 0);
+});
+
+test('applyLayerMasksToRgba honors edgeFeather=0 crisp edge, defringe, and maskExpand on selectionMask', () => {
+  const w = 32;
+  const h = 32;
+  const crop = makeSolidImage(w, h, 255, 255, 255);
+  // Paint orange square with white-tinted fringe at x=8..23, y=8..23
+  paintRect(crop, w, 6, 6, 20, 20, 240, 120, 40);
+
+  const mask = new Uint8Array(w * h);
+  for (let y = 8; y < 24; y++) {
+    for (let x = 8; x < 24; x++) {
+      mask[y * w + x] = 1;
+    }
+  }
+  const region = createMaskRegionFromFullMask(mask, w, h)!;
+
+  // edgeFeather = 0 keeps crisp 255 alpha right on rim pixel (8, 16)
+  const crisp = applyLayerMasksToRgba({
+    cleanedCropRgba: crop,
+    sourceCropRgba: crop,
+    bbox: { x: 0, y: 0, width: w, height: h },
+    selectionMask: region,
+    edgeFeather: 0,
+    defringe: false,
+    maskExpand: 0,
+  });
+  assert.equal(crisp[(16 * w + 8) * 4 + 3], 255);
+  assert.equal(crisp[(16 * w + 7) * 4 + 3], 0);
+
+  // maskExpand = 2 grows selection outward to (6, 16)
+  const expanded = applyLayerMasksToRgba({
+    cleanedCropRgba: crop,
+    sourceCropRgba: crop,
+    bbox: { x: 0, y: 0, width: w, height: h },
+    selectionMask: region,
+    edgeFeather: 0,
+    defringe: false,
+    maskExpand: 2,
+  });
+  assert.equal(expanded[(16 * w + 6) * 4 + 3], 255);
+  assert.equal(expanded[(16 * w + 5) * 4 + 3], 0);
+
+  // maskExpand = -2 shrinks selection inward so (8, 16) and (9, 16) become transparent
+  const contracted = applyLayerMasksToRgba({
+    cleanedCropRgba: crop,
+    sourceCropRgba: crop,
+    bbox: { x: 0, y: 0, width: w, height: h },
+    selectionMask: region,
+    edgeFeather: 0,
+    defringe: false,
+    maskExpand: -2,
+  });
+  assert.equal(contracted[(16 * w + 8) * 4 + 3], 0);
+  assert.equal(contracted[(16 * w + 9) * 4 + 3], 0);
+  assert.equal(contracted[(16 * w + 10) * 4 + 3], 255);
+});
+
+test('computeSmartBrushSelection prunes tiny disconnected rag specks away from stroke without expanding bbox', () => {
+  const w = 120;
+  const h = 80;
+  const rgba = makeSolidImage(w, h, 248, 248, 248);
+  // Target red pill on the right at (70, 25, 36, 22)
+  paintRect(rgba, w, 70, 25, 36, 22, 239, 68, 68);
+  // Tiny 2x2 stray spot on the far left at (12, 60)
+  paintRect(rgba, w, 12, 60, 2, 2, 239, 68, 68);
+
+  const edgeMap = computeBrushEdgeMap(rgba, w, h);
+  const ragGuideMask = new Uint8Array(w * h);
+  for (let y = 25; y < 47; y++) {
+    for (let x = 70; x < 106; x++) {
+      ragGuideMask[y * w + x] = 1;
+    }
+  }
+  // Simulate stray 2x2 RAG leak on far left
+  ragGuideMask[60 * w + 12] = 1;
+  ragGuideMask[60 * w + 13] = 1;
+  ragGuideMask[61 * w + 12] = 1;
+  ragGuideMask[61 * w + 13] = 1;
+
+  const sel = computeSmartBrushSelection({
+    rgba,
+    edgeMap,
+    width: w,
+    height: h,
+    points: [{ x: 88, y: 36 }],
+    brushSize: 16,
+    mode: 'add',
+    autoCompleteObject: true,
+    ragGuideMask,
+    canvasBgColor: [248, 248, 248],
+  });
+
+  const region = createMaskRegionFromFullMask(sel, w, h);
+  assert.ok(region);
+  // Bounding box stays tightly around (70, 25, 36, 22) rather than stretching to x=12!
+  assert.ok(region.bbox.x >= 68, `expected tight bbox.x >= 68, got ${region.bbox.x}`);
+  assert.equal(sel[60 * w + 12], 0);
+});
+
+

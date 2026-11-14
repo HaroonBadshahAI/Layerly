@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, PanelRightClose, Sparkles, SquareX, Wand2, X } from 'lucide-react';
+import { Download, Lock, PanelRightClose, Sparkles, SquareX, Unlock, Wand2, X } from 'lucide-react';
 import type {
   CleanupOptions,
   ExitEffect,
@@ -19,6 +19,7 @@ interface LayerInspectorProps {
     id: string,
     patch: Partial<Pick<ExtractedLayer, 'name' | 'category' | 'shape'>>
   ) => void;
+  onToggleLock?: (id: string) => void;
   onUpdateCleanup: (id: string, patch: Partial<CleanupOptions>) => void;
   onUpdateMotion: (id: string, patch: Partial<MotionConfig>) => void;
   onAiRefineLayer: (id: string) => void;
@@ -65,6 +66,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
   aiEnabled,
   layer,
   onUpdateLayerMeta,
+  onToggleLock,
   onUpdateCleanup,
   onUpdateMotion,
   onAiRefineLayer,
@@ -194,11 +196,37 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             id="layer-name-input"
             type="text"
             value={layer.name}
+            disabled={layer.locked}
             onChange={(e) => onUpdateLayerMeta(layer.id, { name: e.target.value })}
-            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] focus:border-orange-500 focus:outline-none text-xs font-medium text-zinc-900 dark:text-zinc-100"
+            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] focus:border-orange-500 focus:outline-none disabled:opacity-60 text-xs font-medium text-zinc-900 dark:text-zinc-100"
           />
-          <div className="text-[11px] text-zinc-500 font-mono">
-            {Math.round(layer.bbox.width)} × {Math.round(layer.bbox.height)} px · z:{layer.zIndex} · {layer.shape}
+          <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 font-mono">
+            <span>
+              {Math.round(layer.bbox.width)} × {Math.round(layer.bbox.height)} px · z:{layer.zIndex} · {layer.shape}
+            </span>
+            {onToggleLock && (
+              <button
+                type="button"
+                onClick={() => onToggleLock(layer.id)}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium cursor-pointer ${
+                  layer.locked
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                }`}
+              >
+                {layer.locked ? (
+                  <>
+                    <Lock className="w-3 h-3" />
+                    Locked
+                  </>
+                ) : (
+                  <>
+                    <Unlock className="w-3 h-3" />
+                    Lock
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
 
@@ -286,11 +314,12 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               type="range"
               min={0}
               max={110}
+              disabled={layer.locked}
               value={layer.cleanup.tolerance}
               onChange={(e) =>
                 onUpdateCleanup(layer.id, { tolerance: Number(e.target.value) })
               }
-              className="w-full accent-orange-500 cursor-pointer"
+              className="w-full accent-orange-500 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -307,11 +336,38 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               min={0}
               max={3}
               step={1}
+              disabled={layer.locked}
               value={layer.cleanup.edgeFeather}
               onChange={(e) =>
                 onUpdateCleanup(layer.id, { edgeFeather: Number(e.target.value) })
               }
-              className="w-full accent-orange-500 cursor-pointer"
+              className="w-full accent-orange-500 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label htmlFor="mask-expand-slider" className="text-zinc-700 dark:text-zinc-300">
+                Mask Expand / Contract
+              </label>
+              <span className="font-mono text-zinc-500 dark:text-zinc-400">
+                {(layer.cleanup.maskExpand ?? 0) > 0
+                  ? `+${layer.cleanup.maskExpand} px`
+                  : `${layer.cleanup.maskExpand ?? 0} px`}
+              </span>
+            </div>
+            <input
+              id="mask-expand-slider"
+              type="range"
+              min={-4}
+              max={4}
+              step={1}
+              disabled={layer.locked}
+              value={layer.cleanup.maskExpand ?? 0}
+              onChange={(e) =>
+                onUpdateCleanup(layer.id, { maskExpand: Number(e.target.value) })
+              }
+              className="w-full accent-orange-500 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -320,46 +376,50 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               <span>Punch Interior Holes</span>
               <input
                 type="checkbox"
+                disabled={layer.locked}
                 checked={layer.cleanup.punchInteriorHoles}
                 onChange={(e) =>
                   onUpdateCleanup(layer.id, { punchInteriorHoles: e.target.checked })
                 }
-                className="accent-orange-500 rounded cursor-pointer"
+                className="accent-orange-500 rounded cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </label>
             <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
               <span>Preserve Enclosed Icons/Text</span>
               <input
                 type="checkbox"
+                disabled={layer.locked}
                 checked={layer.cleanup.preserveEnclosedChildren}
                 onChange={(e) =>
                   onUpdateCleanup(layer.id, {
                     preserveEnclosedChildren: e.target.checked,
                   })
                 }
-                className="accent-orange-500 rounded cursor-pointer"
+                className="accent-orange-500 rounded cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </label>
             <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
               <span>De-fringe Edge Halo</span>
               <input
                 type="checkbox"
+                disabled={layer.locked}
                 checked={layer.cleanup.defringe}
                 onChange={(e) =>
                   onUpdateCleanup(layer.id, { defringe: e.target.checked })
                 }
-                className="accent-orange-500 rounded cursor-pointer"
+                className="accent-orange-500 rounded cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </label>
             <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
               <span>Strip Local Card Backdrop</span>
               <input
                 type="checkbox"
+                disabled={layer.locked}
                 checked={Boolean(layer.cleanup.useLocalCropBg)}
                 onChange={(e) =>
                   onUpdateCleanup(layer.id, { useLocalCropBg: e.target.checked })
                 }
-                className="accent-orange-500 rounded cursor-pointer"
+                className="accent-orange-500 rounded cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </label>
           </div>

@@ -157,22 +157,29 @@ export function renderLayerRgbaBuffer(
     bgColor: cleanup.bgColor ?? source.bgColor,
   });
 
-  const finalPixels =
-    masks &&
-    (masks.isParentBase ||
-      masks.selectionMask ||
-      masks.erasedMask ||
-      masks.restoredMask)
-      ? applyLayerMasksToRgba({
-          cleanedCropRgba: cleanedPixels,
-          sourceCropRgba: rawCrop.data,
-          bbox: { x, y, width: w, height: h },
-          isParentBase: masks.isParentBase,
-          selectionMask: masks.selectionMask,
-          restoredMask: masks.restoredMask,
-          erasedMask: masks.erasedMask,
-        })
-      : cleanedPixels;
+  const hasMaskAdjustments =
+    Boolean(
+      masks &&
+        (masks.isParentBase ||
+          masks.selectionMask ||
+          masks.erasedMask ||
+          masks.restoredMask)
+    ) || Math.round(cleanup.maskExpand ?? 0) !== 0;
+
+  const finalPixels = hasMaskAdjustments
+    ? applyLayerMasksToRgba({
+        cleanedCropRgba: cleanedPixels,
+        sourceCropRgba: rawCrop.data,
+        bbox: { x, y, width: w, height: h },
+        isParentBase: masks?.isParentBase,
+        selectionMask: masks?.selectionMask,
+        restoredMask: masks?.restoredMask,
+        erasedMask: masks?.erasedMask,
+        edgeFeather: cleanup.edgeFeather,
+        defringe: cleanup.defringe,
+        maskExpand: cleanup.maskExpand,
+      })
+    : cleanedPixels;
 
   const rgbaCopy = new Uint8ClampedArray(finalPixels);
   cropCtx.putImageData(new ImageData(rgbaCopy, w, h), 0, 0);
@@ -457,13 +464,22 @@ export async function exportRemotionZipBundle(
     .filter((l) => l.visible && l.previewDataUrl)
     .sort((a, b) => a.zIndex - b.zIndex);
 
-  activeLayers.forEach((layer, idx) => {
-    if (!layer.previewDataUrl || !layersFolder) return;
-    const base64 = layer.previewDataUrl.split(',')[1];
-    if (base64) {
-      layersFolder.file(sanitizeLayerFilename(layer.name, idx), base64, { base64: true });
-    }
-  });
+  await Promise.all(
+    activeLayers.map(async (layer, idx) => {
+      if (!layer.previewDataUrl || !layersFolder) return;
+      const filename = sanitizeLayerFilename(layer.name, idx);
+      if (layer.previewDataUrl.startsWith('data:')) {
+        const base64 = layer.previewDataUrl.split(',')[1];
+        if (base64) {
+          layersFolder.file(filename, base64, { base64: true });
+        }
+      } else {
+        const response = await fetch(layer.previewDataUrl);
+        const buf = await response.arrayBuffer();
+        layersFolder.file(filename, buf);
+      }
+    })
+  );
 
   const tsxCode = generateRemotionCode(layers, config);
   zip.file('src/LayerMotionScene.tsx', tsxCode);
