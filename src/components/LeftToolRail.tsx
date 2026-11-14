@@ -74,11 +74,11 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   return (
     <aside
       aria-label="Layers and auto-scan sidebar"
-      className="fixed inset-y-0 left-0 z-[60] lg:static lg:z-auto w-[272px] max-w-[85vw] border-r border-white/[0.07] bg-[#101217] flex flex-col shrink-0 overflow-hidden shadow-2xl lg:shadow-none"
+      className="fixed inset-y-0 left-0 z-[60] lg:static lg:z-auto w-[264px] max-w-[85vw] border-r border-white/[0.06] bg-[#0E1014] flex flex-col shrink-0 overflow-hidden shadow-2xl lg:shadow-none"
     >
       {/* Sidebar Header */}
-      <div className="h-11 px-3.5 border-b border-white/[0.07] flex items-center justify-between bg-[#0E1015] shrink-0">
-        <span className="text-xs font-semibold text-zinc-200 tracking-wide">
+      <div className="h-11 px-4 border-b border-white/[0.06] flex items-center justify-between shrink-0">
+        <span className="text-xs font-semibold text-zinc-200">
           Layers &amp; Scan
         </span>
         <button
@@ -93,9 +93,9 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
       </div>
 
       {/* Source Input & Samples */}
-      <div className="p-3.5 border-b border-white/[0.07] space-y-2.5">
+      <div className="p-3.5 border-b border-white/[0.06] space-y-2.5">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-medium text-zinc-400">Source Asset</h2>
+          <h2 className="text-xs font-medium text-zinc-400">Source</h2>
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
@@ -118,60 +118,57 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
           />
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5">
+        <div className="grid grid-cols-3 gap-1 p-1 bg-[#151820] rounded-lg">
           <button
             type="button"
             onClick={() => onSelectSample('google-stitch-thumbnail')}
-            className={`px-2 py-2 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+            className={`px-2 py-1.5 rounded-md text-center text-xs font-medium transition-colors truncate cursor-pointer ${
               activeSampleId === 'google-stitch-thumbnail'
-                ? 'border-orange-500/60 bg-orange-500/[0.08] text-zinc-100'
-                : 'border-white/[0.07] bg-[#0B0D11] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.14]'
+                ? 'bg-[#252A36] text-white'
+                : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
-            <div className="font-medium truncate">Stitch AI</div>
-            <div className="text-[10px] text-zinc-500 truncate">Portrait · UI</div>
+            Stitch AI
           </button>
           <button
             type="button"
             onClick={() => onSelectSample('flight-boarding-card')}
-            className={`px-2 py-2 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+            className={`px-2 py-1.5 rounded-md text-center text-xs font-medium transition-colors truncate cursor-pointer ${
               activeSampleId === 'flight-boarding-card'
-                ? 'border-orange-500/60 bg-orange-500/[0.08] text-zinc-100'
-                : 'border-white/[0.07] bg-[#0B0D11] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.14]'
+                ? 'bg-[#252A36] text-white'
+                : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
-            <div className="font-medium truncate">Flight</div>
-            <div className="text-[10px] text-zinc-500 truncate">Plane · Card</div>
+            Flight
           </button>
           <button
             type="button"
             onClick={() => onSelectSample('ui-shapes-board')}
-            className={`px-2 py-2 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+            className={`px-2 py-1.5 rounded-md text-center text-xs font-medium transition-colors truncate cursor-pointer ${
               activeSampleId === 'ui-shapes-board'
-                ? 'border-orange-500/60 bg-orange-500/[0.08] text-zinc-100'
-                : 'border-white/[0.07] bg-[#0B0D11] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.14]'
+                ? 'bg-[#252A36] text-white'
+                : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
-            <div className="font-medium truncate">Shapes</div>
-            <div className="text-[10px] text-zinc-500 truncate">Circle · Card</div>
+            Shapes
           </button>
         </div>
       </div>
 
       {/* Auto-Scan Controls & Optional AI Switch */}
-      <div className="p-3.5 border-b border-white/[0.07] space-y-2.5">
+      <div className="p-3.5 border-b border-white/[0.06] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-xs font-medium text-zinc-400">Auto-Scan</h2>
           <div
             role="group"
             aria-label="AI Assist mode"
-            className="flex items-center gap-0.5 p-0.5 bg-[#0B0D11] rounded-md border border-white/[0.08]"
+            className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-md"
           >
             <button
               type="button"
               onClick={() => onToggleAi(true)}
               aria-pressed={aiEnabled}
-              className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+              className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
                 aiEnabled
                   ? 'bg-orange-500 text-zinc-950 font-semibold'
                   : 'text-zinc-400 hover:text-zinc-200'
@@ -183,9 +180,9 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
               type="button"
               onClick={() => onToggleAi(false)}
               aria-pressed={!aiEnabled}
-              className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+              className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
                 !aiEnabled
-                  ? 'bg-white/[0.12] text-zinc-100 font-semibold'
+                  ? 'bg-[#252A36] text-zinc-100 font-semibold'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -194,7 +191,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-4 gap-1 p-1 bg-[#0B0D11] rounded-lg border border-white/[0.07]">
+        <div className="grid grid-cols-4 gap-0.5 p-0.5 bg-[#151820] rounded-lg">
           {(
             [
               { id: 'all', label: 'All' },
@@ -207,9 +204,9 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
               key={item.id}
               type="button"
               onClick={() => onScanFilterChange(item.id)}
-              className={`py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 scanFilter === item.id
-                  ? 'bg-[#1D2029] text-white'
+                  ? 'bg-[#252A36] text-white'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -233,7 +230,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
               type="button"
               disabled={!aiEnabled}
               onClick={onAiAutoScan}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:bg-[#181B22] disabled:text-zinc-500 text-zinc-950 font-semibold text-xs whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:bg-[#151820] disabled:text-zinc-500 text-zinc-950 font-semibold text-xs whitespace-nowrap transition-colors cursor-pointer disabled:cursor-not-allowed"
             >
               <Sparkles className="w-3.5 h-3.5" />
               {aiEnabled ? 'AI Auto-Scan Layers' : 'AI Auto-Scan (Off)'}
@@ -243,9 +240,9 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
             type="button"
             disabled={isProcessing}
             onClick={onQuickShapeScan}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-white/[0.09] hover:border-white/[0.18] bg-[#0B0D11] hover:bg-[#14171F] disabled:opacity-50 text-zinc-200 font-medium text-xs transition-colors whitespace-nowrap cursor-pointer"
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#151820] hover:bg-[#1C202B] disabled:opacity-50 text-zinc-200 font-medium text-xs transition-colors whitespace-nowrap cursor-pointer"
           >
-            <Shapes className="w-3.5 h-3.5 text-sky-400" />
+            <Shapes className="w-3.5 h-3.5 text-zinc-400" />
             Quick Shape Scan (Local)
           </button>
         </div>
@@ -253,7 +250,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
 
       {/* Separated Layers Stack */}
       <div className="flex-1 min-h-0 flex flex-col">
-        <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2">
+        <div className="px-4 py-2.5 border-b border-white/[0.05] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs">
             <h2 className="font-medium text-zinc-300">Separated Layers</h2>
             <span className="font-mono text-zinc-500">{layers.length}</span>
@@ -262,7 +259,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
             <button
               type="button"
               onClick={onClearAllLayers}
-              className="text-[11px] font-medium text-zinc-400 hover:text-rose-400 transition-colors cursor-pointer"
+              className="text-[11px] font-medium text-zinc-500 hover:text-rose-400 transition-colors cursor-pointer"
             >
               Clear
             </button>
@@ -273,7 +270,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
           <div className="p-6 text-center text-xs text-zinc-500 space-y-2">
             <ScanSearch className="w-6 h-6 mx-auto text-zinc-600" />
             <p className="leading-relaxed">
-              No layers separated yet. Run Quick Shape Scan, enable AI Auto-Scan, or click an element with Smart Select.
+              No layers yet. Click any element with Smart Select or run Quick Shape Scan.
             </p>
           </div>
         ) : (
@@ -283,18 +280,18 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
               return (
                 <div
                   key={layer.id}
-                  className={`group flex items-center gap-2 p-1.5 rounded-lg border transition-colors ${
+                  className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg transition-colors ${
                     isSelected
-                      ? 'bg-[#181B23] border-orange-500/50'
-                      : 'bg-transparent border-transparent hover:bg-white/[0.04]'
+                      ? 'bg-white/[0.08]'
+                      : 'hover:bg-white/[0.04]'
                   }`}
                 >
                   <button
                     type="button"
                     onClick={() => onSelectLayer(layer.id)}
-                    className="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer"
+                    className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
                   >
-                    <div className="w-8 h-8 rounded checkerboard-bg border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden p-0.5">
+                    <div className="w-7 h-7 rounded-md checkerboard-bg border border-white/[0.06] flex items-center justify-center shrink-0 overflow-hidden p-0.5">
                       {layer.previewDataUrl ? (
                         <img
                           src={layer.previewDataUrl}
@@ -306,10 +303,14 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                       )}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-medium text-zinc-100 truncate">
+                      <div
+                        className={`text-xs font-medium truncate ${
+                          layer.visible ? 'text-zinc-100' : 'text-zinc-500 line-through'
+                        }`}
+                      >
                         {layer.name}
                       </div>
-                      <div className="text-[11px] text-zinc-500 flex items-center gap-1.5 truncate font-mono">
+                      <div className="text-[11px] text-zinc-500 flex items-center gap-1 truncate font-mono">
                         <span>{CATEGORY_LABELS[layer.category]}</span>
                         <span aria-hidden="true">·</span>
                         <span>{layer.shape}</span>
@@ -318,15 +319,17 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                   </button>
 
                   <div
-                    className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
-                      isSelected ? 'opacity-100' : 'opacity-50 group-hover:opacity-100'
+                    className={`flex items-center shrink-0 transition-opacity ${
+                      isSelected
+                        ? 'opacity-100'
+                        : 'opacity-40 sm:opacity-0 group-hover:opacity-100 focus-within:opacity-100'
                     }`}
                   >
                     <button
                       type="button"
                       onClick={() => onMoveLayerZ(layer.id, 'up')}
                       aria-label={`Bring ${layer.name} forward`}
-                      className="p-1 text-zinc-400 hover:text-zinc-100 rounded cursor-pointer"
+                      className="p-0.5 text-zinc-400 hover:text-zinc-100 rounded cursor-pointer"
                     >
                       <ArrowUp className="w-3 h-3" />
                     </button>
@@ -334,7 +337,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                       type="button"
                       onClick={() => onMoveLayerZ(layer.id, 'down')}
                       aria-label={`Send ${layer.name} backward`}
-                      className="p-1 text-zinc-400 hover:text-zinc-100 rounded cursor-pointer"
+                      className="p-0.5 text-zinc-400 hover:text-zinc-100 rounded cursor-pointer"
                     >
                       <ArrowDown className="w-3 h-3" />
                     </button>
@@ -344,7 +347,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                       aria-label={
                         layer.visible ? `Hide ${layer.name}` : `Show ${layer.name}`
                       }
-                      className="p-1 text-zinc-400 hover:text-zinc-100 rounded cursor-pointer"
+                      className="p-0.5 text-zinc-400 hover:text-zinc-100 rounded cursor-pointer"
                     >
                       {layer.visible ? (
                         <Eye className="w-3.5 h-3.5" />
@@ -356,7 +359,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                       type="button"
                       onClick={() => onDeleteLayer(layer.id)}
                       aria-label={`Delete ${layer.name}`}
-                      className="p-1 text-zinc-400 hover:text-rose-400 rounded cursor-pointer"
+                      className="p-0.5 text-zinc-400 hover:text-rose-400 rounded cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -370,3 +373,4 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
     </aside>
   );
 };
+

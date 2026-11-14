@@ -34,6 +34,18 @@ import { generateRealCodeFromSpec, type CodeOutputFormat } from './utils/imageTo
 import { parseGeminiApiError } from './utils/aiErrors';
 import { exportCompositionToMp4 } from './utils/videoRenderer';
 import { sanitizeLayerFilename } from './utils/remotionCodegen';
+import {
+  canRedo as hasRedo,
+  canUndo as hasUndo,
+  createHistory,
+  pushHistory,
+  redoHistory,
+  replacePresent,
+  resetHistory,
+  undoHistory,
+  type HistoryState,
+  type PushHistoryOptions,
+} from './utils/history';
 import { LeftToolRail } from './components/LeftToolRail';
 import { CanvasWorkspace, type CanvasToolMode } from './components/CanvasWorkspace';
 import { RemotionStage } from './components/RemotionStage';
@@ -42,6 +54,22 @@ import { LayerInspector } from './components/LayerInspector';
 import { ExportModal } from './components/ExportModal';
 
 type WorkspaceMode = 'canvas' | 'remotion' | 'code';
+
+interface StudioSnapshot {
+  layers: ExtractedLayer[];
+  selectedLayerId: string | null;
+  compConfig: CompositionConfig;
+}
+
+const INITIAL_COMP_CONFIG: CompositionConfig = {
+  width: 1672,
+  height: 941,
+  fps: 30,
+  durationInFrames: 120,
+  backgroundType: 'transparent',
+  customBgColor: '#0D1017',
+  staggerFrames: 6,
+};
 
 function createResizedDataUrl(source: LoadedSourceCanvas, maxDim = 1024): string {
   const scale = Math.min(1, maxDim / Math.max(source.width, source.height));
@@ -81,17 +109,77 @@ export default function App() {
     mq.addEventListener('change', handleChange);
     return () => mq.removeEventListener('change', handleChange);
   }, []);
+
   const [activeSampleId, setActiveSampleId] = useState<string>('google-stitch-thumbnail');
   const [scanFilter, setScanFilter] = useState<ScanFilterMode>('all');
 
   const [sourceAsset, setSourceAsset] = useState<SourceImageAsset | null>(null);
   const sourceCanvasRef = useRef<LoadedSourceCanvas | null>(null);
 
-  const [layers, setLayers] = useState<ExtractedLayer[]>([]);
+  const [history, setHistory] = useState<HistoryState<StudioSnapshot>>(() =>
+    createHistory({
+      layers: [],
+      selectedLayerId: null,
+      compConfig: INITIAL_COMP_CONFIG,
+    })
+  );
+  const historyRef = useRef(history);
+  historyRef.current = history;
+
+  const dragBaseSnapshotRef = useRef<StudioSnapshot | null>(null);
+
+  const layers = history.present.layers;
+  const selectedLayerId = history.present.selectedLayerId;
+  const compConfig = history.present.compConfig;
   const layersRef = useRef<ExtractedLayer[]>(layers);
   layersRef.current = layers;
 
-  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const canUndo = hasUndo(history);
+  const canRedo = hasRedo(history);
+
+  const commitSnapshot = useCallback(
+    (
+      updater: (curr: StudioSnapshot) => StudioSnapshot,
+      options?: PushHistoryOptions<StudioSnapshot>
+    ) => {
+      setHistory((prev) => {
+        const nextSnap = updater(prev.present);
+        const nextHistory = pushHistory(prev, nextSnap, options);
+        historyRef.current = nextHistory;
+        return nextHistory;
+      });
+    },
+    []
+  );
+
+  const previewSnapshot = useCallback(
+    (updater: (curr: StudioSnapshot) => StudioSnapshot) => {
+      setHistory((prev) => {
+        const nextSnap = updater(prev.present);
+        const nextHistory = replacePresent(prev, nextSnap);
+        historyRef.current = nextHistory;
+        return nextHistory;
+      });
+    },
+    []
+  );
+
+  const resetStudioSnapshot = useCallback((nextSnap: StudioSnapshot) => {
+    dragBaseSnapshotRef.current = null;
+    const nextHistory = resetHistory(nextSnap);
+    historyRef.current = nextHistory;
+    setHistory(nextHistory);
+  }, []);
+
+  const setSelectedLayerId = useCallback(
+    (id: string | null) => {
+      previewSnapshot((curr) =>
+        curr.selectedLayerId === id ? curr : { ...curr, selectedLayerId: id }
+      );
+    },
+    [previewSnapshot]
+  );
+
   const [aiEnabled, setAiEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('layermotion:ai-enabled');
@@ -120,15 +208,72 @@ export default function App() {
   const [aiGeneratedCode, setAiGeneratedCode] = useState<string | null>(null);
   const [isGeneratingAiCode, setIsGeneratingAiCode] = useState(false);
 
-  const [compConfig, setCompConfig] = useState<CompositionConfig>({
-    width: 1672,
-    height: 941,
-    fps: 30,
-    durationInFrames: 120,
-    backgroundType: 'transparent',
-    customBgColor: '#0D1017',
-    staggerFrames: 6,
-  });
+  const blurIfDisabled = () => {
+    requestAnimationFrame(() => {
+      const el = document.activeElement;
+      if (el instanceof HTMLButtonElement && el.disabled) {
+        el.blur();
+      }
+    });
+  };
+
+  const handleUndo = useCallback(() => {
+    if (!hasUndo(historyRef.current)) return;
+    dragBaseSnapshotRef.current = null;
+    setRefinementNote(null);
+    setInfoBanner(null);
+    setHistory((prev) => {
+      const next = undoHistory(prev);
+      historyRef.current = next;
+      return next;
+    });
+    blurIfDisabled();
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    if (!hasRedo(historyRef.current)) return;
+    dragBaseSnapshotRef.current = null;
+    setRefinementNote(null);
+    setInfoBanner(null);
+    setHistory((prev) => {
+      const next = redoHistory(prev);
+      historyRef.current = next;
+      return next;
+    });
+    blurIfDisabled();
+  }, []);
+
+  // Global Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z / Ctrl+Y shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (target.isContentEditable || tag === 'TEXTAREA') return;
+        if (
+          tag === 'INPUT' &&
+          !['range', 'checkbox', 'radio', 'button', 'file'].includes(
+            (target as HTMLInputElement).type
+          )
+        ) {
+          return;
+        }
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
 
   const buildLayerFromSpec = useCallback(
     (
@@ -200,28 +345,25 @@ export default function App() {
     setInfoBanner('AI processing stopped.');
   }, []);
 
-  const handleToggleAi = useCallback(
-    (enabled: boolean) => {
-      setAiEnabled(enabled);
-      try {
-        localStorage.setItem('layermotion:ai-enabled', String(enabled));
-      } catch {
-        // ignore storage errors
+  const handleToggleAi = useCallback((enabled: boolean) => {
+    setAiEnabled(enabled);
+    try {
+      localStorage.setItem('layermotion:ai-enabled', String(enabled));
+    } catch {
+      // ignore storage errors
+    }
+    if (!enabled) {
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+        aiAbortRef.current = null;
       }
-      if (!enabled) {
-        if (aiAbortRef.current) {
-          aiAbortRef.current.abort();
-          aiAbortRef.current = null;
-        }
-        setIsProcessing(false);
-        setIsRefining(false);
-        setInfoBanner('AI Assist turned Off — local scanning, cleanup, and MP4 export remain active.');
-      } else {
-        setInfoBanner(null);
-      }
-    },
-    []
-  );
+      setIsProcessing(false);
+      setIsRefining(false);
+      setInfoBanner('AI Assist turned Off — local scanning, cleanup, and MP4 export remain active.');
+    } else {
+      setInfoBanner(null);
+    }
+  }, []);
 
   const loadSourceUrl = useCallback(
     async (
@@ -247,11 +389,12 @@ export default function App() {
           width: loaded.width,
           height: loaded.height,
         });
-        setCompConfig((prev) => ({
-          ...prev,
+
+        const nextConfig: CompositionConfig = {
+          ...historyRef.current.present.compConfig,
           width: loaded.width,
           height: loaded.height,
-        }));
+        };
 
         const sample = SAMPLE_SCENES.find((s) => s.id === presetId);
         if (sample) {
@@ -300,8 +443,11 @@ export default function App() {
               idx * presetStagger
             );
           });
-          setLayers(initialLayers);
-          setSelectedLayerId(initialLayers[initialLayers.length - 1]?.id ?? null);
+          resetStudioSnapshot({
+            layers: initialLayers,
+            selectedLayerId: initialLayers[initialLayers.length - 1]?.id ?? null,
+            compConfig: nextConfig,
+          });
         } else {
           // Run deterministic shape & object scan for custom or Shapes & UI sample
           const detected = runLocalShapeScan(loaded, 38);
@@ -334,8 +480,11 @@ export default function App() {
               idx * 6
             );
           });
-          setLayers(scannedLayers);
-          setSelectedLayerId(scannedLayers[0]?.id ?? null);
+          resetStudioSnapshot({
+            layers: scannedLayers,
+            selectedLayerId: scannedLayers[0]?.id ?? null,
+            compConfig: nextConfig,
+          });
         }
       } catch (err) {
         setErrorBanner(
@@ -345,7 +494,7 @@ export default function App() {
         setIsProcessing(false);
       }
     },
-    [buildLayerFromSpec]
+    [buildLayerFromSpec, resetStudioSnapshot]
   );
 
   // Load the uploaded Google Stitch graphic on first mount
@@ -459,8 +608,11 @@ export default function App() {
       return;
     }
 
-    setLayers((prev) => [...prev, ...newLayers]);
-    setSelectedLayerId(newLayers[0].id);
+    commitSnapshot((curr) => ({
+      ...curr,
+      layers: [...curr.layers, ...newLayers],
+      selectedLayerId: newLayers[0].id,
+    }));
     if (skipped > 0) {
       setInfoBanner(
         `Added ${newLayers.length} new layer(s) (big objects first); skipped ${skipped} already-cropped element(s).`
@@ -539,7 +691,6 @@ export default function App() {
       let firstExisting: ExtractedLayer | null = null;
       let skipped = 0;
 
-      // Prioritize big complete objects first while preserving zIndex back-to-front ordering
       const sortedAiItems = [...aiItems].sort((a, b) => {
         const areaA = (a.xmax - a.xmin) * (a.ymax - a.ymin);
         const areaB = (b.xmax - b.xmin) * (b.ymax - b.ymin);
@@ -598,8 +749,11 @@ export default function App() {
         return;
       }
 
-      setLayers((prev) => [...prev, ...newLayers]);
-      setSelectedLayerId(newLayers[0].id);
+      commitSnapshot((curr) => ({
+        ...curr,
+        layers: [...curr.layers, ...newLayers],
+        selectedLayerId: newLayers[0].id,
+      }));
       if (skipped > 0) {
         setInfoBanner(
           `Added ${newLayers.length} new AI layer(s) (big objects first); skipped ${skipped} already-cropped element(s).`
@@ -633,14 +787,16 @@ export default function App() {
     setErrorBanner(null);
     setInfoBanner(null);
 
-    // 1. Object-first Smart Select (groups multi-color objects, prioritizes big objects, isolates enclosed UI pills when clicked)
     let localReg = runLocalSmartSelect(loaded, pxX, pxY, 36);
     const current = layersRef.current;
 
     if (localReg) {
       const duplicate = findDuplicateCroppedLayer(localReg.bbox, current);
       if (duplicate) {
-        if (localReg.childCandidate && !findDuplicateCroppedLayer(localReg.childCandidate.bbox, current)) {
+        if (
+          localReg.childCandidate &&
+          !findDuplicateCroppedLayer(localReg.childCandidate.bbox, current)
+        ) {
           localReg = localReg.childCandidate;
         } else {
           setSelectedLayerId(duplicate.id);
@@ -682,11 +838,13 @@ export default function App() {
         current.length * compConfig.staggerFrames
       );
       createdId = localLayer.id;
-      setLayers((prev) => [...prev, localLayer]);
-      setSelectedLayerId(localLayer.id);
+      commitSnapshot((curr) => ({
+        ...curr,
+        layers: [...curr.layers, localLayer],
+        selectedLayerId: localLayer.id,
+      }));
     }
 
-    // 2. Semantic AI Smart Selection only when local segmentation missed or grabbed a tiny fragment (<1.2% of image)
     const totalPixels = Math.max(1, loaded.width * loaded.height);
     const localArea = localReg ? localReg.bbox.width * localReg.bbox.height : 0;
     const needsAiFallback = !localReg || localArea / totalPixels < 0.012;
@@ -740,21 +898,24 @@ export default function App() {
         loaded.height
       );
 
-      // Re-crop check against other existing layers using AI's refined box
       const otherLayers = layersRef.current.filter((l) => l.id !== createdId);
       const dupAi = findDuplicateCroppedLayer(aiBbox, otherLayers);
       if (dupAi) {
         if (createdId) {
-          setLayers((prev) => prev.filter((l) => l.id !== createdId));
+          previewSnapshot((curr) => ({
+            ...curr,
+            layers: curr.layers.filter((l) => l.id !== createdId),
+            selectedLayerId: dupAi.id,
+          }));
+        } else {
+          setSelectedLayerId(dupAi.id);
         }
-        setSelectedLayerId(dupAi.id);
         setInfoBanner(
           `Already cropped: selected existing "${dupAi.name}" layer (duplicate crop prevented).`
         );
         return;
       }
 
-      // Compute seed point relative to AI bounding box
       const localSeed = {
         x: Math.max(0, Math.min(aiBbox.width - 1, pxX - aiBbox.x)),
         y: Math.max(0, Math.min(aiBbox.height - 1, pxY - aiBbox.y)),
@@ -772,8 +933,9 @@ export default function App() {
       const previewDataUrl = renderLayerTransparentPng(loaded, aiBbox, refinedCleanup);
 
       if (createdId) {
-        setLayers((prev) =>
-          prev.map((l) =>
+        previewSnapshot((curr) => ({
+          ...curr,
+          layers: curr.layers.map((l) =>
             l.id === createdId
               ? {
                   ...l,
@@ -786,8 +948,8 @@ export default function App() {
                   previewDataUrl,
                 }
               : l
-          )
-        );
+          ),
+        }));
       } else {
         const newAiLayer = buildLayerFromSpec(
           loaded,
@@ -803,8 +965,11 @@ export default function App() {
           },
           otherLayers.length * compConfig.staggerFrames
         );
-        setLayers((prev) => [...prev, newAiLayer]);
-        setSelectedLayerId(newAiLayer.id);
+        commitSnapshot((curr) => ({
+          ...curr,
+          layers: [...curr.layers, newAiLayer],
+          selectedLayerId: newAiLayer.id,
+        }));
       }
     } catch {
       // Keep local Smart Selection result silently if AI endpoint is unavailable or aborted
@@ -841,29 +1006,88 @@ export default function App() {
         shape: analysis.shape,
         bbox,
         zIndex: maxZ + 1,
-        preset: analysis.shape === 'circle' || analysis.shape === 'pill' ? 'pop-spring' : 'scale-fade',
+        preset:
+          analysis.shape === 'circle' || analysis.shape === 'pill'
+            ? 'pop-spring'
+            : 'scale-fade',
         sourceMethod: 'manual-crop',
         cleanup: analysis.cleanup,
       },
       layersRef.current.length * compConfig.staggerFrames
     );
-    setLayers((prev) => [...prev, created]);
-    setSelectedLayerId(created.id);
+    commitSnapshot((curr) => ({
+      ...curr,
+      layers: [...curr.layers, created],
+      selectedLayerId: created.id,
+    }));
   };
 
   const handleUpdateLayerBox = (id: string, bbox: PixelBox, commit = true) => {
     const loaded = sourceCanvasRef.current;
-    setLayers((prev) =>
-      prev.map((layer) => {
+
+    if (!commit) {
+      if (dragBaseSnapshotRef.current === null) {
+        dragBaseSnapshotRef.current = historyRef.current.present;
+      }
+      previewSnapshot((curr) => ({
+        ...curr,
+        layers: curr.layers.map((layer) =>
+          layer.id === id ? { ...layer, bbox } : layer
+        ),
+      }));
+      return;
+    }
+
+    const baseSnap = dragBaseSnapshotRef.current;
+    dragBaseSnapshotRef.current = null;
+
+    if (baseSnap) {
+      const origLayer = baseSnap.layers.find((l) => l.id === id);
+      const changed =
+        !origLayer ||
+        origLayer.bbox.x !== bbox.x ||
+        origLayer.bbox.y !== bbox.y ||
+        origLayer.bbox.width !== bbox.width ||
+        origLayer.bbox.height !== bbox.height;
+
+      const updatedLayers = baseSnap.layers.map((layer) => {
         if (layer.id !== id) return layer;
-        if (!commit) {
-          return { ...layer, bbox };
-        }
         const previewDataUrl = loaded
           ? renderLayerTransparentPng(loaded, bbox, layer.cleanup)
           : layer.previewDataUrl;
         return { ...layer, bbox, previewDataUrl };
-      })
+      });
+      const nextSnap: StudioSnapshot = {
+        ...baseSnap,
+        layers: updatedLayers,
+      };
+
+      if (changed) {
+        setHistory((prev) => {
+          const restored = { ...prev, present: baseSnap };
+          const pushed = pushHistory(restored, nextSnap);
+          historyRef.current = pushed;
+          return pushed;
+        });
+      } else {
+        previewSnapshot(() => nextSnap);
+      }
+      return;
+    }
+
+    // Direct commit (e.g., arrow-key nudge)
+    commitSnapshot(
+      (curr) => ({
+        ...curr,
+        layers: curr.layers.map((layer) => {
+          if (layer.id !== id) return layer;
+          const previewDataUrl = loaded
+            ? renderLayerTransparentPng(loaded, bbox, layer.cleanup)
+            : layer.previewDataUrl;
+          return { ...layer, bbox, previewDataUrl };
+        }),
+      }),
+      { coalesceKey: `nudge-${id}`, coalesceWindowMs: 450 }
     );
   };
 
@@ -888,15 +1112,20 @@ export default function App() {
 
   const handleUpdateCleanup = (id: string, patch: Partial<CleanupOptions>) => {
     const loaded = sourceCanvasRef.current;
-    setLayers((prev) =>
-      prev.map((layer) => {
-        if (layer.id !== id) return layer;
-        const nextCleanup = { ...layer.cleanup, ...patch };
-        const previewDataUrl = loaded
-          ? renderLayerTransparentPng(loaded, layer.bbox, nextCleanup)
-          : layer.previewDataUrl;
-        return { ...layer, cleanup: nextCleanup, previewDataUrl };
-      })
+    const keys = Object.keys(patch).sort().join(',');
+    commitSnapshot(
+      (curr) => ({
+        ...curr,
+        layers: curr.layers.map((layer) => {
+          if (layer.id !== id) return layer;
+          const nextCleanup = { ...layer.cleanup, ...patch };
+          const previewDataUrl = loaded
+            ? renderLayerTransparentPng(loaded, layer.bbox, nextCleanup)
+            : layer.previewDataUrl;
+          return { ...layer, cleanup: nextCleanup, previewDataUrl };
+        }),
+      }),
+      { coalesceKey: `cleanup-${id}-${keys}`, coalesceWindowMs: 500 }
     );
   };
 
@@ -963,8 +1192,9 @@ export default function App() {
       };
       const previewDataUrl = renderLayerTransparentPng(loaded, layer.bbox, nextCleanup);
 
-      setLayers((prev) =>
-        prev.map((l) =>
+      commitSnapshot((curr) => ({
+        ...curr,
+        layers: curr.layers.map((l) =>
           l.id === id
             ? {
                 ...l,
@@ -973,8 +1203,8 @@ export default function App() {
                 previewDataUrl,
               }
             : l
-        )
-      );
+        ),
+      }));
       setRefinementNote(ref.notes);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1042,32 +1272,36 @@ export default function App() {
   };
 
   const handleMoveLayerZ = (id: string, direction: 'up' | 'down') => {
-    setLayers((prev) => {
-      const sorted = [...prev].sort((a, b) => a.zIndex - b.zIndex);
+    commitSnapshot((curr) => {
+      const sorted = [...curr.layers].sort((a, b) => a.zIndex - b.zIndex);
       const idx = sorted.findIndex((l) => l.id === id);
-      if (idx < 0) return prev;
+      if (idx < 0) return curr;
       const swapIdx = direction === 'up' ? idx + 1 : idx - 1;
-      if (swapIdx < 0 || swapIdx >= sorted.length) return prev;
+      if (swapIdx < 0 || swapIdx >= sorted.length) return curr;
 
       const copy = [...sorted];
       const temp = copy[idx];
       copy[idx] = copy[swapIdx];
       copy[swapIdx] = temp;
 
-      return copy.map((l, i) => ({ ...l, zIndex: i + 1 }));
+      return {
+        ...curr,
+        layers: copy.map((l, i) => ({ ...l, zIndex: i + 1 })),
+      };
     });
   };
 
   const handleApplyStagger = (staggerFrames: number) => {
-    setLayers((prev) => {
-      const sorted = [...prev].sort((a, b) => a.zIndex - b.zIndex);
-      const map = new Map(
-        sorted.map((l, idx) => [l.id, idx * staggerFrames])
-      );
-      return prev.map((l) => ({
-        ...l,
-        motion: { ...l.motion, startFrame: map.get(l.id) ?? l.motion.startFrame },
-      }));
+    commitSnapshot((curr) => {
+      const sorted = [...curr.layers].sort((a, b) => a.zIndex - b.zIndex);
+      const map = new Map(sorted.map((l, idx) => [l.id, idx * staggerFrames]));
+      return {
+        ...curr,
+        layers: curr.layers.map((l) => ({
+          ...l,
+          motion: { ...l.motion, startFrame: map.get(l.id) ?? l.motion.startFrame },
+        })),
+      };
     });
   };
 
@@ -1155,65 +1389,62 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
-      {/* Top Bar Contract: 3 zones separated by gap-8 on desktop */}
-      <header className="h-13 px-2.5 sm:px-3 md:px-5 border-b border-white/[0.07] bg-[#0B0C10] flex items-center justify-between gap-1.5 sm:gap-3 md:gap-8 shrink-0">
-        {/* Zone 1: Single text element wordmark */}
+      {/* Minimalist 3-Zone Studio Top Bar */}
+      <header className="h-12 px-3 sm:px-4 md:px-6 border-b border-white/[0.06] bg-[#0B0C10] flex items-center justify-between gap-2 sm:gap-4 md:gap-8 shrink-0">
         <a
           href="/"
-          className="font-display text-sm sm:text-base md:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          className="font-display text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
         >
           LayerMotion
         </a>
 
-        {/* Zone 2: Clean single-line workspace navigation */}
-        <nav className="flex items-center gap-2 sm:gap-5 md:gap-7 text-[11px] sm:text-xs md:text-sm font-medium min-w-0">
+        <nav className="flex items-center gap-3 sm:gap-6 md:gap-8 text-[11px] sm:text-xs md:text-[13px] font-medium min-w-0">
           <button
             type="button"
             onClick={() => setWorkspaceMode('canvas')}
-            className={`flex items-center gap-1 sm:gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1.5 py-1.5 border-b-[1.5px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'canvas'
                 ? 'border-orange-500 text-white'
                 : 'border-transparent text-zinc-400 hover:text-zinc-100'
             }`}
           >
-            <Layers className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
+            <Layers className="w-3.5 h-3.5 shrink-0" />
             <span>Scan</span>
             <span className="hidden sm:inline">&amp; Crop</span>
           </button>
           <button
             type="button"
             onClick={() => setWorkspaceMode('remotion')}
-            className={`flex items-center gap-1 sm:gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1.5 py-1.5 border-b-[1.5px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'remotion'
                 ? 'border-orange-500 text-white'
                 : 'border-transparent text-zinc-400 hover:text-zinc-100'
             }`}
           >
-            <Play className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
+            <Play className="w-3.5 h-3.5 shrink-0" />
             <span>Remotion</span>
             <span className="hidden sm:inline">Stage</span>
           </button>
           <button
             type="button"
             onClick={() => setWorkspaceMode('code')}
-            className={`flex items-center gap-1 sm:gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1.5 py-1.5 border-b-[1.5px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'code'
                 ? 'border-orange-500 text-white'
                 : 'border-transparent text-zinc-400 hover:text-zinc-100'
             }`}
           >
-            <Code2 className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
+            <Code2 className="w-3.5 h-3.5 shrink-0" />
             <span className="sm:hidden">Code</span>
             <span className="hidden sm:inline">Image → Code</span>
           </button>
         </nav>
 
-        {/* Zone 3: Primary CTA */}
         <div className="flex items-center shrink-0">
           <button
             type="button"
             onClick={() => setExportModalOpen(true)}
-            className="flex items-center gap-1 sm:gap-1.5 md:gap-2 px-2.5 sm:px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-zinc-950 font-semibold text-[11px] sm:text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-[11px] sm:text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 shrink-0" />
             <span>Export</span>
@@ -1224,7 +1455,7 @@ export default function App() {
 
       {/* Non-blocking Error & Info Banners */}
       {errorBanner && (
-        <div className="px-4 py-2 bg-rose-950/60 border-b border-rose-500/30 flex items-center justify-between gap-4 text-xs text-rose-200 shrink-0">
+        <div className="px-4 py-2 bg-rose-950/50 border-b border-rose-500/25 flex items-center justify-between gap-4 text-xs text-rose-200 shrink-0">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
             <span>{errorBanner}</span>
@@ -1243,10 +1474,10 @@ export default function App() {
       {infoBanner && !errorBanner && (
         <div
           role="status"
-          className="px-4 py-2 bg-[#141720] border-b border-white/[0.08] flex items-center justify-between gap-4 text-xs text-zinc-200 shrink-0"
+          className="px-4 py-2 bg-[#111318] border-b border-white/[0.06] flex items-center justify-between gap-4 text-xs text-zinc-300 shrink-0"
         >
           <div className="flex items-center gap-2">
-            <Info className="w-4 h-4 text-sky-400 shrink-0" />
+            <Info className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
             <span>{infoBanner}</span>
           </div>
           <button
@@ -1262,7 +1493,6 @@ export default function App() {
 
       {/* Main 3-Pane Studio */}
       <main className="flex-1 min-h-0 flex overflow-hidden relative">
-        {/* Mobile/Tablet Drawer Scrim */}
         {(leftSidebarOpen || rightSidebarOpen) && (
           <div
             aria-hidden="true"
@@ -1295,18 +1525,29 @@ export default function App() {
             setRefinementNote(null);
           }}
           onToggleVisibility={(id) =>
-            setLayers((prev) =>
-              prev.map((l) => (l.id === id ? { ...l, visible: !l.visible } : l))
-            )
+            commitSnapshot((curr) => ({
+              ...curr,
+              layers: curr.layers.map((l) =>
+                l.id === id ? { ...l, visible: !l.visible } : l
+              ),
+            }))
           }
           onMoveLayerZ={handleMoveLayerZ}
           onDeleteLayer={(id) => {
-            setLayers((prev) => prev.filter((l) => l.id !== id));
-            if (selectedLayerId === id) setSelectedLayerId(null);
+            commitSnapshot((curr) => ({
+              ...curr,
+              layers: curr.layers.filter((l) => l.id !== id),
+              selectedLayerId:
+                curr.selectedLayerId === id ? null : curr.selectedLayerId,
+            }));
           }}
           onClearAllLayers={() => {
-            setLayers([]);
-            setSelectedLayerId(null);
+            if (layersRef.current.length === 0) return;
+            commitSnapshot((curr) => ({
+              ...curr,
+              layers: [],
+              selectedLayerId: null,
+            }));
             setRefinementNote(null);
             setInfoBanner(null);
           }}
@@ -1318,6 +1559,10 @@ export default function App() {
             rightOpen={rightSidebarOpen}
             onToggleLeft={() => setLeftSidebarOpen((v) => !v)}
             onToggleRight={() => setRightSidebarOpen((v) => !v)}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
             sourceAsset={sourceAsset}
             layers={layers}
             selectedLayerId={selectedLayerId}
@@ -1346,20 +1591,34 @@ export default function App() {
             rightOpen={rightSidebarOpen}
             onToggleLeft={() => setLeftSidebarOpen((v) => !v)}
             onToggleRight={() => setRightSidebarOpen((v) => !v)}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
             layers={layers}
             config={compConfig}
             selectedLayerId={selectedLayerId}
             onSelectLayer={setSelectedLayerId}
             onUpdateConfig={(patch) =>
-              setCompConfig((prev) => ({ ...prev, ...patch }))
+              commitSnapshot(
+                (curr) => ({
+                  ...curr,
+                  compConfig: { ...curr.compConfig, ...patch },
+                }),
+                { coalesceKey: `comp-${Object.keys(patch).sort().join(',')}` }
+              )
             }
             onUpdateLayerStartFrame={(id, startFrame) =>
-              setLayers((prev) =>
-                prev.map((l) =>
-                  l.id === id
-                    ? { ...l, motion: { ...l.motion, startFrame } }
-                    : l
-                )
+              commitSnapshot(
+                (curr) => ({
+                  ...curr,
+                  layers: curr.layers.map((l) =>
+                    l.id === id
+                      ? { ...l, motion: { ...l.motion, startFrame } }
+                      : l
+                  ),
+                }),
+                { coalesceKey: `start-${id}`, coalesceWindowMs: 500 }
               )
             }
             onApplyStagger={handleApplyStagger}
@@ -1412,16 +1671,31 @@ export default function App() {
             aiEnabled={aiEnabled}
             layer={selectedLayer}
             onUpdateLayerMeta={(id, patch) =>
-              setLayers((prev) =>
-                prev.map((l) => (l.id === id ? { ...l, ...patch } : l))
+              commitSnapshot(
+                (curr) => ({
+                  ...curr,
+                  layers: curr.layers.map((l) =>
+                    l.id === id ? { ...l, ...patch } : l
+                  ),
+                }),
+                { coalesceKey: `meta-${id}-${Object.keys(patch).sort().join(',')}` }
               )
             }
             onUpdateCleanup={handleUpdateCleanup}
             onUpdateMotion={(id, patch) =>
-              setLayers((prev) =>
-                prev.map((l) =>
-                  l.id === id ? { ...l, motion: { ...l.motion, ...patch } } : l
-                )
+              commitSnapshot(
+                (curr) => ({
+                  ...curr,
+                  layers: curr.layers.map((l) =>
+                    l.id === id
+                      ? { ...l, motion: { ...l.motion, ...patch } }
+                      : l
+                  ),
+                }),
+                {
+                  coalesceKey: `motion-${id}-${Object.keys(patch).sort().join(',')}`,
+                  coalesceWindowMs: 500,
+                }
               )
             }
             onAiRefineLayer={(id) => void handleAiRefineLayer(id)}
@@ -1455,3 +1729,4 @@ export default function App() {
     </div>
   );
 }
+

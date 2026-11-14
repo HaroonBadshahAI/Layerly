@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Copy, Download, FileArchive, Video, X } from 'lucide-react';
 import type { CompositionConfig, ExtractedLayer } from '../types/layers';
 import { generateRemotionCode, sanitizeLayerFilename } from '../utils/remotionCodegen';
@@ -34,6 +34,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const activeLayers = [...layers]
@@ -66,22 +78,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Export transparent assets and Remotion code"
-      className="fixed inset-0 z-[70] bg-black/80 flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-4xl max-h-[88vh] bg-[#101217] border border-white/[0.1] rounded-xl flex flex-col overflow-hidden shadow-2xl">
+      <div className="w-full max-w-4xl max-h-[88vh] bg-[#0E1014] border border-white/[0.08] rounded-2xl flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
-        <div className="px-4 sm:px-6 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+        <div className="px-4 sm:px-6 py-4 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h2 className="text-base font-semibold text-zinc-100">
               Export Transparent Layer Pack
             </h2>
             <p className="text-xs text-zinc-400 mt-0.5 font-mono">
-              {activeLayers.length} transparent PNG assets · {config.width}×{config.height} · {config.fps} fps Remotion scene
+              {activeLayers.length} transparent PNG assets · {config.width}×{config.height} · {config.fps} fps
             </p>
           </div>
-          <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
             {isExportingMp4 ? (
-              <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#181B23] border border-emerald-500/40 text-xs text-zinc-100 whitespace-nowrap">
+              <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#151820] border border-emerald-500/35 text-xs text-zinc-100 whitespace-nowrap">
                 <div className="w-3.5 h-3.5 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin" />
                 <span className="font-mono">{mp4Progress}%</span>
                 <span className="hidden sm:inline text-zinc-300">{mp4Phase}</span>
@@ -99,9 +114,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 type="button"
                 disabled={activeLayers.length === 0}
                 onClick={() => void onDownloadMp4()}
-                className="flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-semibold text-xs transition-colors whitespace-nowrap cursor-pointer"
+                className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#151820] hover:bg-[#1E222D] disabled:opacity-45 text-zinc-100 font-medium text-xs transition-colors whitespace-nowrap cursor-pointer"
               >
-                <Video className="w-4 h-4" />
+                <Video className="w-4 h-4 text-emerald-400" />
                 Download Video (.mp4)
               </button>
             )}
@@ -109,7 +124,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               type="button"
               disabled={isZipping || activeLayers.length === 0}
               onClick={handleZip}
-              className="flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-zinc-950 font-semibold text-xs transition-colors whitespace-nowrap cursor-pointer"
+              className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-45 text-zinc-950 font-semibold text-xs transition-colors whitespace-nowrap cursor-pointer"
             >
               <FileArchive className="w-4 h-4" />
               {isZipping ? 'Bundling ZIP...' : 'Download Remotion Pack (.zip)'}
@@ -126,14 +141,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         </div>
 
         {/* Sub-tabs */}
-        <div className="px-6 py-2.5 border-b border-white/[0.07] bg-[#0D0F14] flex items-center justify-between">
-          <div className="flex items-center gap-1 p-0.5 bg-[#090A0D] rounded-lg border border-white/[0.08]">
+        <div className="px-6 py-2.5 border-b border-white/[0.06] bg-[#0B0C10] flex items-center justify-between">
+          <div className="flex items-center gap-1 p-0.5 bg-[#151820] rounded-lg">
             <button
               type="button"
               onClick={() => setActiveTab('assets')}
               className={`px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                 activeTab === 'assets'
-                  ? 'bg-[#1D2029] text-white'
+                  ? 'bg-[#252A36] text-white'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -144,7 +159,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               onClick={() => setActiveTab('code')}
               className={`px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                 activeTab === 'code'
-                  ? 'bg-[#1D2029] text-white'
+                  ? 'bg-[#252A36] text-white'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -156,7 +171,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <button
               type="button"
               onClick={handleCopyCode}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-white/[0.1] hover:border-white/[0.2] text-xs text-zinc-200 cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#151820] hover:bg-[#1E222D] text-xs text-zinc-200 cursor-pointer"
             >
               {copied ? (
                 <>

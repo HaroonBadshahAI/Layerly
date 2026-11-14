@@ -149,36 +149,38 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
 
   return (
     <div className="flex-1 flex flex-col min-w-0 bg-[#090A0D] overflow-hidden">
-      {/* Single-Row Studio Toolbar */}
-      <div className="h-11 px-3 border-b border-white/[0.07] bg-[#101217] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+      {/* Minimalist Code Toolbar */}
+      <div className="h-11 px-3 border-b border-white/[0.06] bg-[#0E1014] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onToggleLeft}
             aria-expanded={leftOpen}
             aria-label={leftOpen ? 'Hide layers sidebar' : 'Show layers sidebar'}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
               leftOpen
-                ? 'border-white/[0.12] bg-[#181B23] text-zinc-100'
-                : 'border-white/[0.07] bg-[#0B0D11] text-zinc-300 hover:text-white'
+                ? 'bg-white/[0.08] text-zinc-100'
+                : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
             }`}
           >
             <PanelLeft className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">Layers</span>
           </button>
 
-          {/* Motion Style Selector (inspired by lemo-opuscar themes) */}
+          <div className="h-4 w-px bg-white/[0.08] mx-0.5 shrink-0" aria-hidden="true" />
+
+          {/* Motion Style Selector */}
           <div
             role="group"
             aria-label="Code motion style"
-            className="flex items-center gap-0.5 p-0.5 bg-[#0B0D11] rounded-md border border-white/[0.08]"
+            className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-lg"
           >
             {THEMES.map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => onThemeChange(t.id)}
-                className={`px-2 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                   theme === t.id
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-400 hover:text-zinc-100'
@@ -189,13 +191,13 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-0.5 p-0.5 bg-[#0B0D11] rounded-md border border-white/[0.08]">
+          <div className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-lg">
             <button
               type="button"
               onClick={() => onFormatChange('remotion-tsx')}
-              className={`px-2 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                 outputFormat === 'remotion-tsx'
-                  ? 'bg-[#1D2029] text-white'
+                  ? 'bg-[#252A36] text-white'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -204,9 +206,9 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => onFormatChange('react-tailwind')}
-              className={`px-2 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                 outputFormat === 'react-tailwind'
-                  ? 'bg-[#1D2029] text-white'
+                  ? 'bg-[#252A36] text-white'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -216,15 +218,15 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 ml-auto shrink-0">
-          <div className="hidden sm:flex items-center gap-0.5 p-0.5 bg-[#0B0D11] rounded-md border border-white/[0.08]">
+          <div className="hidden sm:flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-lg">
             {(['split', 'preview', 'code'] as const).map((mode) => (
               <button
                 key={mode}
                 type="button"
                 onClick={() => setPaneMode(mode)}
-                className={`px-2 py-1 rounded text-xs font-medium capitalize whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2 py-1 rounded-md text-xs font-medium capitalize whitespace-nowrap shrink-0 cursor-pointer ${
                   paneMode === mode
-                    ? 'bg-[#1D2029] text-white'
+                    ? 'bg-[#252A36] text-white'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
@@ -237,7 +239,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
             <button
               type="button"
               onClick={onStopAi}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
             >
               <SquareX className="w-3.5 h-3.5" />
               Stop AI
@@ -247,7 +249,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
               type="button"
               disabled={!aiEnabled}
               onClick={onGenerateAiCode}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-orange-500/40 bg-orange-500/10 hover:bg-orange-500/20 disabled:opacity-45 disabled:border-white/[0.08] disabled:bg-transparent text-orange-300 disabled:text-zinc-500 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#151820] hover:bg-[#1E222D] disabled:opacity-45 text-orange-400 disabled:text-zinc-500 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>{aiEnabled ? 'AI Semantic Code' : 'AI Off'}</span>
@@ -257,7 +259,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-white/[0.09] bg-[#0B0D11] hover:border-white/[0.2] text-zinc-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#151820] hover:bg-[#1E222D] text-zinc-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
           >
             {copied ? (
               <>
@@ -275,7 +277,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
           <button
             type="button"
             onClick={handleDownloadTsx}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>.tsx</span>

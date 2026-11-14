@@ -6,8 +6,10 @@ import {
   MousePointer,
   PanelLeft,
   PanelRight,
+  Redo2,
   SquareDashedMousePointer,
   SquareX,
+  Undo2,
   ZoomIn,
   ZoomOut,
   Maximize2,
@@ -22,6 +24,10 @@ interface CanvasWorkspaceProps {
   rightOpen: boolean;
   onToggleLeft: () => void;
   onToggleRight: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   sourceAsset: SourceImageAsset | null;
   layers: ExtractedLayer[];
   selectedLayerId: string | null;
@@ -58,14 +64,14 @@ const HANDLE_POSITIONS: Array<{
   id: ResizeHandle;
   style: React.CSSProperties;
 }> = [
-  { id: 'nw', style: { top: -5, left: -5 } },
-  { id: 'n', style: { top: -5, left: '50%', transform: 'translateX(-50%)' } },
-  { id: 'ne', style: { top: -5, right: -5 } },
-  { id: 'e', style: { top: '50%', right: -5, transform: 'translateY(-50%)' } },
-  { id: 'se', style: { bottom: -5, right: -5 } },
-  { id: 's', style: { bottom: -5, left: '50%', transform: 'translateX(-50%)' } },
-  { id: 'sw', style: { bottom: -5, left: -5 } },
-  { id: 'w', style: { top: '50%', left: -5, transform: 'translateY(-50%)' } },
+  { id: 'nw', style: { top: -4, left: -4 } },
+  { id: 'n', style: { top: -4, left: '50%', transform: 'translateX(-50%)' } },
+  { id: 'ne', style: { top: -4, right: -4 } },
+  { id: 'e', style: { top: '50%', right: -4, transform: 'translateY(-50%)' } },
+  { id: 'se', style: { bottom: -4, right: -4 } },
+  { id: 's', style: { bottom: -4, left: '50%', transform: 'translateX(-50%)' } },
+  { id: 'sw', style: { bottom: -4, left: -4 } },
+  { id: 'w', style: { top: '50%', left: -4, transform: 'translateY(-50%)' } },
 ];
 
 export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
@@ -73,6 +79,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   rightOpen,
   onToggleLeft,
   onToggleRight,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   sourceAsset,
   layers,
   selectedLayerId,
@@ -179,7 +189,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     };
   };
 
-  // Global window pointer tracking so Box Crop & Select/Move never cancel near or past canvas edges
   const isDraggingMarquee = Boolean(dragStart);
   const isDraggingBox = Boolean(activeInteraction);
 
@@ -232,20 +241,22 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   if (!sourceAsset) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-8 bg-[#090A0D] text-center">
-        <div className="max-w-md border border-white/[0.08] bg-[#101217] rounded-xl p-8">
-          <div className="w-11 h-11 rounded-lg bg-[#181B23] border border-white/[0.08] flex items-center justify-center mx-auto mb-4 text-orange-400">
+        <div className="max-w-sm space-y-4">
+          <div className="w-11 h-11 rounded-xl bg-[#13151B] border border-white/[0.08] flex items-center justify-center mx-auto text-zinc-200">
             <Layers className="w-5 h-5" />
           </div>
-          <h2 className="text-base font-semibold text-zinc-100 mb-2">
-            Load an image to separate layers
-          </h2>
-          <p className="text-xs text-zinc-400 mb-6 leading-relaxed">
-            Upload a UI mockup, geometric graphic, or object illustration to auto-crop elements into transparent PNG layers for Remotion.
-          </p>
+          <div className="space-y-1.5">
+            <h2 className="text-base font-semibold text-zinc-100">
+              Load an image to separate layers
+            </h2>
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              Upload a UI mockup, geometric graphic, or object illustration to isolate transparent PNG layers.
+            </p>
+          </div>
           <button
             type="button"
             onClick={onUploadClick}
-            className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-zinc-950 font-semibold text-xs transition-colors cursor-pointer"
+            className="px-4 py-2 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-xs transition-colors cursor-pointer"
           >
             Upload Image
           </button>
@@ -323,59 +334,65 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   return (
     <div className="flex-1 flex flex-col min-w-0 bg-[#090A0D] relative overflow-hidden">
-      {/* Single-Row Studio Sub-Toolbar */}
-      <div className="h-11 px-3 border-b border-white/[0.07] bg-[#101217] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+      {/* Minimalist Studio Toolbar */}
+      <div className="h-11 px-3 border-b border-white/[0.06] bg-[#0E1014] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onToggleLeft}
             aria-expanded={leftOpen}
             aria-label={leftOpen ? 'Hide layers sidebar' : 'Show layers sidebar'}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            title={leftOpen ? 'Hide layers sidebar' : 'Show layers sidebar'}
+            className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               leftOpen
-                ? 'border-white/[0.12] bg-[#181B23] text-zinc-100'
-                : 'border-white/[0.07] bg-[#0B0D11] text-zinc-300 hover:text-white'
+                ? 'bg-white/[0.08] text-zinc-100'
+                : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
             }`}
           >
             <PanelLeft className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Layers</span>
+            <span className="hidden 2xl:inline">Layers</span>
           </button>
 
-          <div className="flex items-center gap-0.5 p-0.5 bg-[#0B0D11] rounded-md border border-white/[0.08]">
+          <div className="h-4 w-px bg-white/[0.08] mx-0.5 shrink-0" aria-hidden="true" />
+
+          {/* Primary Selection Tools */}
+          <div className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-lg">
             <button
               type="button"
               onClick={() => onToolModeChange('smart-select')}
               aria-label="Smart Select tool"
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 toolMode === 'smart-select'
                   ? 'bg-orange-500 text-zinc-950 font-semibold'
-                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
+                  : 'text-zinc-300 hover:text-white'
               }`}
             >
               <Crosshair className="w-3.5 h-3.5" />
-              <span>Smart Select</span>
+              <span className="hidden sm:inline">Smart Select</span>
+              <span className="sm:hidden">Smart</span>
             </button>
             <button
               type="button"
               onClick={() => onToolModeChange('manual-crop')}
               aria-label="Box Crop tool"
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 toolMode === 'manual-crop'
                   ? 'bg-orange-500 text-zinc-950 font-semibold'
-                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
+                  : 'text-zinc-300 hover:text-white'
               }`}
             >
               <SquareDashedMousePointer className="w-3.5 h-3.5" />
-              <span>Box Crop</span>
+              <span className="hidden sm:inline">Box Crop</span>
+              <span className="sm:hidden">Crop</span>
             </button>
             <button
               type="button"
               onClick={() => onToolModeChange('inspect')}
               aria-label="Inspect and Move Layers tool"
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 toolMode === 'inspect'
                   ? 'bg-orange-500 text-zinc-950 font-semibold'
-                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
+                  : 'text-zinc-300 hover:text-white'
               }`}
             >
               <MousePointer className="w-3.5 h-3.5" />
@@ -383,16 +400,44 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               <span className="xl:hidden">Move</span>
             </button>
           </div>
+
+          <div className="h-4 w-px bg-white/[0.08] mx-0.5 shrink-0" aria-hidden="true" />
+
+          {/* Undo / Redo */}
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={!canUndo}
+              aria-label="Undo"
+              title="Undo (Ctrl+Z)"
+              className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] disabled:text-zinc-600 disabled:hover:bg-transparent transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">Undo</span>
+            </button>
+            <button
+              type="button"
+              onClick={onRedo}
+              disabled={!canRedo}
+              aria-label="Redo"
+              title="Redo (Ctrl+Shift+Z)"
+              className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] disabled:text-zinc-600 disabled:hover:bg-transparent transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">Redo</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex items-center gap-1.5 ml-auto shrink-0">
-          <div className="flex items-center gap-0.5 p-0.5 bg-[#0B0D11] rounded-md border border-white/[0.08]">
+          <div className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-lg">
             <button
               type="button"
               onClick={() => setViewMode('source')}
-              className={`px-2 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 viewMode === 'source'
-                  ? 'bg-[#1D2029] text-zinc-100'
+                  ? 'bg-[#252A36] text-white'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -401,9 +446,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => setViewMode('isolated')}
-              className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 viewMode === 'isolated'
-                  ? 'bg-[#1D2029] text-zinc-100'
+                  ? 'bg-[#252A36] text-white'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -412,7 +457,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             </button>
           </div>
 
-          <div className="hidden md:flex items-center gap-0.5 border border-white/[0.08] bg-[#0B0D11] rounded-md px-1 py-0.5">
+          <div className="hidden md:flex items-center gap-0.5 bg-[#151820] rounded-lg px-1 py-0.5">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.15).toFixed(2))))}
@@ -447,20 +492,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             onClick={onToggleRight}
             aria-expanded={rightOpen}
             aria-label={rightOpen ? 'Hide inspector sidebar' : 'Show inspector sidebar'}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            title={rightOpen ? 'Hide inspector sidebar' : 'Show inspector sidebar'}
+            className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               rightOpen
-                ? 'border-white/[0.12] bg-[#181B23] text-zinc-100'
-                : 'border-white/[0.07] bg-[#0B0D11] text-zinc-300 hover:text-white'
+                ? 'bg-white/[0.08] text-zinc-100'
+                : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
             }`}
           >
             <PanelRight className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Inspector</span>
+            <span className="hidden 2xl:inline">Inspector</span>
           </button>
         </div>
       </div>
 
-      {/* Contextual Helper Strip */}
-      <div className="px-3.5 py-1.5 border-b border-white/[0.05] bg-[#0D0F14] flex items-center justify-between text-[11px] text-zinc-400 shrink-0 gap-2">
+      {/* Quiet Helper Strip */}
+      <div className="px-4 py-1.5 border-b border-white/[0.04] bg-[#0B0C10] flex items-center justify-between text-[11px] text-zinc-400 shrink-0 gap-2">
         <div className="flex items-center gap-2 truncate min-w-0">
           <span className="text-zinc-200 font-medium whitespace-nowrap">
             {toolMode === 'smart-select'
@@ -470,12 +516,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               : 'Select & Move'}
           </span>
           <span className="hidden sm:inline text-zinc-600" aria-hidden="true">·</span>
-          <span className="hidden sm:inline truncate text-zinc-400">
+          <span className="hidden sm:inline truncate text-zinc-500">
             {toolMode === 'smart-select'
-              ? 'Click any button, card, shape, or object to auto-isolate its transparent layer'
+              ? 'Click any object, card, or shape to extract a transparent layer'
               : toolMode === 'manual-crop'
-              ? 'Drag a rectangle around any element to extract a clean transparent asset'
-              : 'Click a box to select, drag to move, or drag corner handles to resize'}
+              ? 'Drag across any region to crop a clean transparent cutout'
+              : 'Drag a box to reposition or pull handles to resize'}
           </span>
         </div>
         <div className="font-mono text-zinc-500 whitespace-nowrap shrink-0">
@@ -484,7 +530,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       </div>
 
       {/* Interactive Viewport Stage */}
-      <div className="flex-1 overflow-auto flex items-center justify-center p-4 sm:p-6 checkerboard-bg relative">
+      <div className="flex-1 overflow-auto flex items-center justify-center p-4 sm:p-8 checkerboard-bg relative">
         <div
           ref={stageRef}
           data-testid="interactive-canvas-stage"
@@ -503,7 +549,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 : 'default',
             touchAction: 'none',
           }}
-          className="relative isolate select-none shadow-2xl border border-white/[0.12] rounded-lg overflow-hidden shrink-0 transition-transform duration-100"
+          className="relative isolate select-none shadow-2xl border border-white/[0.1] rounded-lg overflow-hidden shrink-0 transition-transform duration-100"
         >
           {viewMode === 'source' ? (
             <img
@@ -535,7 +581,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                         height: `${heightPct}%`,
                         zIndex: layer.zIndex,
                       }}
-                      className="absolute object-fill pointer-events-none drop-shadow-[0_4px_12px_rgba(0,0,0,0.35)]"
+                      className="absolute object-fill pointer-events-none drop-shadow-[0_4px_12px_rgba(0,0,0,0.3)]"
                     />
                   );
                 })}
@@ -603,27 +649,35 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   top: `${topPct}%`,
                   width: `${widthPct}%`,
                   height: `${heightPct}%`,
-                  borderColor: isSelected ? '#F97316' : isHovered ? color : `${color}70`,
-                  backgroundColor: isSelected
-                    ? 'rgba(249, 115, 22, 0.08)'
+                  borderColor: isSelected
+                    ? '#F97316'
                     : isHovered
-                    ? 'rgba(255, 255, 255, 0.05)'
+                    ? color
+                    : 'rgba(255, 255, 255, 0.22)',
+                  backgroundColor: isSelected
+                    ? 'rgba(249, 115, 22, 0.06)'
+                    : isHovered
+                    ? 'rgba(255, 255, 255, 0.04)'
                     : 'transparent',
                   pointerEvents: toolMode === 'inspect' ? 'auto' : 'none',
                   cursor: toolMode === 'inspect' ? 'grab' : 'default',
                   zIndex: 10 + layer.zIndex,
                 }}
-                className={`absolute border-[1.5px] transition-colors ${
-                  isSelected ? 'border-solid shadow-[0_0_0_1px_rgba(249,115,22,0.45)]' : 'border-dashed'
+                className={`absolute border transition-colors ${
+                  isSelected
+                    ? 'border-[1.5px] shadow-[0_0_0_1px_rgba(249,115,22,0.35)]'
+                    : ''
                 }`}
               >
                 {(isSelected || isHovered) && (
                   <div
                     style={{
                       backgroundColor: isSelected ? '#F97316' : color,
-                      top: topPct < 6 ? 4 : -24,
+                      top: topPct < 6 ? 4 : -22,
                     }}
-                    className="absolute left-0 px-1.5 py-0.5 rounded text-[11px] font-medium text-zinc-950 whitespace-nowrap shadow-sm pointer-events-none z-50"
+                    className={`absolute ${
+                      leftPct > 65 ? 'right-0' : 'left-0'
+                    } max-w-[200px] truncate px-1.5 py-0.5 rounded text-[11px] font-medium text-zinc-950 whitespace-nowrap shadow-sm pointer-events-none z-50`}
                   >
                     {layer.name} · {layer.shape}
                   </div>
@@ -681,7 +735,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 width: `${(marqueeBox.width / sourceAsset.width) * 100}%`,
                 height: `${(marqueeBox.height / sourceAsset.height) * 100}%`,
               }}
-              className="absolute border-2 border-orange-400 bg-orange-500/15 z-50 pointer-events-none"
+              className="absolute border-[1.5px] border-orange-400 bg-orange-500/12 z-50 pointer-events-none"
             >
               <div className="absolute -top-6 left-0 px-1.5 py-0.5 rounded bg-orange-500 text-[10px] font-mono font-semibold text-zinc-950 whitespace-nowrap">
                 {marqueeBox.width} × {marqueeBox.height}
@@ -703,13 +757,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           {/* Loading Overlay */}
           {isProcessing && (
             <div className="absolute inset-0 bg-black/70 flex items-center justify-center z-50">
-              <div className="px-4 py-3 rounded-lg bg-[#101217] border border-white/[0.12] flex items-center gap-3 shadow-2xl">
+              <div className="px-4 py-3 rounded-xl bg-[#111318] border border-white/[0.1] flex items-center gap-3 shadow-2xl">
                 <div className="w-4 h-4 border-2 border-orange-500 border-t-transparent rounded-full animate-spin shrink-0" />
                 <span className="text-xs font-medium text-zinc-100">{processingLabel}</span>
                 <button
                   type="button"
                   onClick={onStopAi}
-                  className="ml-2 flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                  className="ml-2 flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <SquareX className="w-3.5 h-3.5" />
                   Stop
