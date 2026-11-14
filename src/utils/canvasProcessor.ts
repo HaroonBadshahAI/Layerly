@@ -4,21 +4,29 @@ import type {
   CodeSceneSpec,
   CompositionConfig,
   ExtractedLayer,
+  LayerMaskRegion,
   MotionStyleTheme,
   NormalizedBox,
   PixelBox,
 } from '../types/layers';
 import {
   applyTransparentCleanup,
+  buildRagObjectMaskAtPoints,
   classifyGeometry,
   colorDistanceSq,
   estimateBackgroundColor,
+  type RagSegmentationResult,
+  runObjectRagSegmentation,
   scanConnectedComponents,
   smartSelectAtPoint,
 } from './segmentation';
 import { analyzeLayersToCodeSpec } from './imageToCode';
 import { generateRemotionCode, sanitizeLayerFilename } from './remotionCodegen';
-import { applyLayerMasksToRgba, computeBrushEdgeMap } from './layerMasks';
+import {
+  applyLayerMasksToRgba,
+  computeBrushEdgeMap,
+  createMaskRegionFromSubMask,
+} from './layerMasks';
 
 export interface LoadedSourceCanvas {
   canvas: HTMLCanvasElement;
@@ -30,6 +38,7 @@ export interface LoadedSourceCanvas {
 }
 
 const sourceEdgeMapCache = new WeakMap<LoadedSourceCanvas, Uint16Array>();
+const sourceRagCache = new WeakMap<LoadedSourceCanvas, RagSegmentationResult>();
 
 export function getSourceEdgeMap(source: LoadedSourceCanvas): Uint16Array {
   let cached = sourceEdgeMapCache.get(source);
@@ -38,6 +47,31 @@ export function getSourceEdgeMap(source: LoadedSourceCanvas): Uint16Array {
     sourceEdgeMapCache.set(source, cached);
   }
   return cached;
+}
+
+export function getSourceRagSegmentation(source: LoadedSourceCanvas): RagSegmentationResult {
+  let cached = sourceRagCache.get(source);
+  if (!cached) {
+    cached = runObjectRagSegmentation(source.imageData.data, source.width, source.height, 36);
+    sourceRagCache.set(source, cached);
+  }
+  return cached;
+}
+
+export function computeSmartBrushRagGuideMask(
+  source: LoadedSourceCanvas,
+  points: Array<{ x: number; y: number }>
+): Uint8Array | null {
+  const rag = getSourceRagSegmentation(source);
+  const edgeMap = getSourceEdgeMap(source);
+  return buildRagObjectMaskAtPoints(
+    rag,
+    source.imageData.data,
+    edgeMap,
+    source.width,
+    source.height,
+    points
+  );
 }
 
 export async function loadImageToCanvas(url: string): Promise<LoadedSourceCanvas> {
@@ -160,6 +194,31 @@ export function renderLayerTransparentPng(
   masks?: LayerMaskSet
 ): string {
   return renderLayerRgbaBuffer(source, bbox, cleanup, masks).dataUrl;
+}
+
+/**
+ * Computes a tight binary LayerMaskRegion matching the currently opaque pixels (> 8 alpha) of `layer`.
+ */
+export function computeLayerOpaqueMaskRegion(
+  source: LoadedSourceCanvas,
+  layer: ExtractedLayer
+): LayerMaskRegion | undefined {
+  const { rgba, width, height } = renderLayerRgbaBuffer(
+    source,
+    layer.bbox,
+    layer.cleanup,
+    {
+      isParentBase: layer.isParentBase,
+      selectionMask: layer.selectionMask,
+      erasedMask: layer.erasedMask,
+      restoredMask: layer.restoredMask,
+    }
+  );
+  const opaqueSubMask = new Uint8Array(width * height);
+  for (let i = 0; i < width * height; i++) {
+    if (rgba[i * 4 + 3] > 8) opaqueSubMask[i] = 1;
+  }
+  return createMaskRegionFromSubMask(opaqueSubMask, layer.bbox);
 }
 
 /**

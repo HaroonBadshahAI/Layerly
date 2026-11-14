@@ -1,5 +1,11 @@
-import type { LayerMaskRegion, PixelBox } from '../types/layers';
-import { colorDistanceSq } from './segmentation';
+import type { ExtractedLayer, LayerMaskRegion, PixelBox } from '../types/layers';
+import {
+  cleanBinaryMaskSpecks,
+  colorDistanceSq,
+  defringeEdges,
+  estimateBackgroundColor,
+  featherAlphaMask,
+} from './segmentation';
 
 export function encodeBinaryMaskToRle(mask: Uint8Array): number[] {
   const len = mask.length;
@@ -208,6 +214,62 @@ export function maskRegionsEqual(
 }
 
 /**
+ * Finds already-cropped visible child/inner layers enclosed or substantially overlapped
+ * inside a newly selected outer bounding box so the outer layer can automatically exclude them.
+ */
+export function findEnclosedChildLayers(
+  outerBox: PixelBox,
+  existingLayers: ExtractedLayer[],
+  excludeIds?: Set<string>
+): ExtractedLayer[] {
+  const outerArea = Math.max(1, outerBox.width * outerBox.height);
+  const enclosed: ExtractedLayer[] = [];
+
+  for (const candidate of existingLayers) {
+    if (!candidate.visible || candidate.isParentBase) continue;
+    if (excludeIds && excludeIds.has(candidate.id)) continue;
+
+    const candArea = Math.max(1, candidate.bbox.width * candidate.bbox.height);
+    if (candArea >= outerArea * 0.85) continue;
+
+    const ix1 = Math.max(outerBox.x, candidate.bbox.x);
+    const iy1 = Math.max(outerBox.y, candidate.bbox.y);
+    const ix2 = Math.min(outerBox.x + outerBox.width, candidate.bbox.x + candidate.bbox.width);
+    const iy2 = Math.min(outerBox.y + outerBox.height, candidate.bbox.y + candidate.bbox.height);
+    if (ix2 <= ix1 || iy2 <= iy1) continue;
+
+    const interArea = (ix2 - ix1) * (iy2 - iy1);
+    if (interArea >= candArea * 0.55) {
+      enclosed.push(candidate);
+    }
+  }
+
+  return enclosed;
+}
+
+/**
+ * Computes z-index insertion point when a newly created outer layer encloses already-cropped
+ * child layers so all inner children stay ordered cleanly ABOVE the outer parent.
+ */
+export function computeInsertZOrderForOuterLayer(
+  existingLayers: ExtractedLayer[],
+  enclosedChildren: ExtractedLayer[],
+  enclosingParent?: ExtractedLayer | null
+): { outerZIndex: number; zShiftThreshold: number } | null {
+  if (enclosedChildren.length === 0) return null;
+  const minChildZ = enclosedChildren.reduce(
+    (m, c) => Math.min(m, c.zIndex),
+    Number.POSITIVE_INFINITY
+  );
+  if (!Number.isFinite(minChildZ)) return null;
+
+  const minAllowedZ = enclosingParent ? enclosingParent.zIndex + 1 : 1;
+  const outerZIndex = Math.max(minAllowedZ, minChildZ);
+  void existingLayers;
+  return { outerZIndex, zShiftThreshold: outerZIndex };
+}
+
+/**
  * Rasterizes a circular polyline stroke into a binary mask over [0..width) x [0..height).
  */
 export function rasterizeStrokeCapsule(
@@ -311,10 +373,15 @@ export function computeBrushEdgeMap(
 }
 
 /**
- * Intelligent boundary-following Smart Brush selection.
- * Paints over an object or region, snapping outward up to `1.55 * brushRadius` along
- * color-continuous pixels while stopping cleanly at strong Sobel object boundaries.
- * Supports expanding ('add') or refining/trimming ('subtract') an existing selection mask.
+ * Intelligent whole-object & boundary-following Smart Brush selection.
+ *
+ * When `autoCompleteObject` is enabled (default) in `'add'` mode:
+ * - Brushing any portion of an object expands cleanly across the entire object,
+ *   combining full-resolution edge-bounded region growing with optional RAG object
+ *   segmentation and interior detail fill while respecting canvas backdrop holes
+ *   and excluding already-cropped inner layers (`excludeMask`).
+ * - `'subtract'` mode (or `autoCompleteObject = false`) stays localized around the
+ *   stroke for surgical boundary refinement.
  */
 export function computeSmartBrushSelection(params: {
   rgba: Uint8ClampedArray;
@@ -326,6 +393,10 @@ export function computeSmartBrushSelection(params: {
   mode: 'add' | 'subtract';
   existingMask?: Uint8Array | null;
   colorTolerance?: number;
+  autoCompleteObject?: boolean;
+  ragGuideMask?: Uint8Array | null;
+  excludeMask?: Uint8Array | null;
+  canvasBgColor?: [number, number, number];
 }): Uint8Array {
   const {
     rgba,
@@ -336,21 +407,34 @@ export function computeSmartBrushSelection(params: {
     brushSize,
     mode,
     existingMask,
-    colorTolerance = 32,
+    colorTolerance = 34,
+    autoCompleteObject = true,
+    ragGuideMask,
+    excludeMask,
+    canvasBgColor,
   } = params;
 
   const total = width * height;
   const out = existingMask ? new Uint8Array(existingMask) : new Uint8Array(total);
   if (points.length === 0 || total === 0) return out;
 
+  const isWholeObjectAdd = mode === 'add' && autoCompleteObject;
   const radius = Math.max(3, brushSize * 0.5);
-  const expandRadius = Math.max(radius + 4, radius * 1.55);
-  const expandRadiusSq = expandRadius * expandRadius;
+  const localExpandRadius = Math.max(
+    radius + 4,
+    radius * (mode === 'subtract' ? 1.8 : 1.55)
+  );
+  const localExpandRadiusSq = localExpandRadius * localExpandRadius;
   const coreRadius = Math.max(2, radius * 0.48);
   const coreRadiusSq = coreRadius * coreRadius;
   const tolSq = colorTolerance * colorTolerance * 3;
+  const maxDriftTolSq = Math.round(tolSq * 2.6);
   const stepTolSq = Math.max(180, Math.round(tolSq * 0.55));
-  const edgeStopThreshold = 46;
+  const smoothGradStepSq = 10 * 10 * 3;
+  const edgeStopThreshold = isWholeObjectAdd ? 42 : 46;
+
+  const bg = canvasBgColor ?? estimateBackgroundColor(rgba, width, height);
+  const bgGuardTolSq = 14 * 14 * 3;
 
   // Deduplicate/densify stroke points so fast pointer sweeps never skip segments
   const densePts: Array<{ x: number; y: number }> = [points[0]];
@@ -376,8 +460,10 @@ export function computeSmartBrushSelection(params: {
   for (const pt of densePts) {
     const cx = Math.max(0, Math.min(width - 1, Math.round(pt.x)));
     const cy = Math.max(0, Math.min(height - 1, Math.round(pt.y)));
-    const cIdx = (cy * width + cx) * 4;
+    const cPos = cy * width + cx;
+    const cIdx = cPos * 4;
     if (rgba[cIdx + 3] < 16) continue;
+    if (excludeMask && excludeMask[cPos] === 1) continue;
 
     // Sample local core color around (cx, cy) excluding edge pixels
     let sumR = 0;
@@ -393,6 +479,7 @@ export function computeSmartBrushSelection(params: {
         if (sx < 0 || sx >= width) continue;
         const pos = sy * width + sx;
         if (rgba[pos * 4 + 3] < 16) continue;
+        if (excludeMask && excludeMask[pos] === 1) continue;
         if (edgeMap[pos] < edgeStopThreshold) {
           sumR += rgba[pos * 4];
           sumG += rgba[pos * 4 + 1];
@@ -404,6 +491,8 @@ export function computeSmartBrushSelection(params: {
     const refR = count > 0 ? Math.round(sumR / count) : rgba[cIdx];
     const refG = count > 0 ? Math.round(sumG / count) : rgba[cIdx + 1];
     const refB = count > 0 ? Math.round(sumB / count) : rgba[cIdx + 2];
+    const seedBgDistSq = colorDistanceSq(refR, refG, refB, bg[0], bg[1], bg[2]);
+    const guardAgainstCanvasBg = isWholeObjectAdd && seedBgDistSq > 16 * 16 * 3;
 
     let head = 0;
     let tail = 0;
@@ -421,7 +510,7 @@ export function computeSmartBrushSelection(params: {
         if (dx * dx + dy * dy > coreRadiusSq) continue;
         const pos = y * width + x;
         if (rgba[pos * 4 + 3] < 16) continue;
-        // Core pixels only join if not across a hard boundary from the brush center
+        if (excludeMask && excludeMask[pos] === 1) continue;
         const dRef = colorDistanceSq(
           rgba[pos * 4],
           rgba[pos * 4 + 1],
@@ -440,7 +529,7 @@ export function computeSmartBrushSelection(params: {
       }
     }
 
-    // Boundary-aware expansion inside expandRadius
+    // Boundary-aware expansion: unbounded for whole-object auto-complete, localized for subtract/manual
     while (head < tail) {
       const pos = queue[head++];
       const px = pos % width;
@@ -460,11 +549,15 @@ export function computeSmartBrushSelection(params: {
       for (let i = 0; i < 4; i++) {
         const nPos = neighbors[i];
         if (nPos < 0 || visited[nPos] === 1) continue;
-        const nx = nPos % width;
-        const ny = (nPos / width) | 0;
-        const dx = nx - cx;
-        const dy = ny - cy;
-        if (dx * dx + dy * dy > expandRadiusSq) continue;
+        if (excludeMask && excludeMask[nPos] === 1) continue;
+
+        if (!isWholeObjectAdd) {
+          const nx = nPos % width;
+          const ny = (nPos / width) | 0;
+          const dx = nx - cx;
+          const dy = ny - cy;
+          if (dx * dx + dy * dy > localExpandRadiusSq) continue;
+        }
 
         const nIdx = nPos * 4;
         if (rgba[nIdx + 3] < 16) continue;
@@ -475,6 +568,17 @@ export function computeSmartBrushSelection(params: {
         const stepDist = colorDistanceSq(nr, ng, nb, pr, pg, pb);
         const refDist = colorDistanceSq(nr, ng, nb, refR, refG, refB);
 
+        // Never leak into exterior canvas background or background-blended anti-aliased rim halos
+        if (guardAgainstCanvasBg) {
+          const distBg = colorDistanceSq(nr, ng, nb, bg[0], bg[1], bg[2]);
+          if (distBg <= bgGuardTolSq && refDist > distBg * 1.4) {
+            continue;
+          }
+          if (edgeMap[nPos] >= 28 && distBg < refDist) {
+            continue;
+          }
+        }
+
         // Stop cleanly at object edges unless virtually identical to the painted core
         if (edgeMap[nPos] >= edgeStopThreshold && refDist > 120) {
           continue;
@@ -482,7 +586,15 @@ export function computeSmartBrushSelection(params: {
         if (stepDist > stepTolSq && refDist > 160) {
           continue;
         }
-        if (refDist > tolSq) {
+
+        if (isWholeObjectAdd) {
+          const withinTol = refDist <= tolSq * 1.4;
+          const smoothShade =
+            edgeMap[nPos] < 24 && stepDist <= smoothGradStepSq && refDist <= maxDriftTolSq;
+          if (!withinTol && !smoothShade) {
+            continue;
+          }
+        } else if (refDist > tolSq) {
           continue;
         }
 
@@ -493,17 +605,146 @@ export function computeSmartBrushSelection(params: {
     }
   }
 
-  // Smooth tiny 1px pinholes inside the stroke mask
-  if (width >= 4 && height >= 4) {
-    const copy = new Uint8Array(strokeMask);
+  // Merge whole-object RAG segmentation mask when auto-completing multi-color objects
+  if (isWholeObjectAdd && ragGuideMask && ragGuideMask.length === total) {
+    for (let i = 0; i < total; i++) {
+      if (ragGuideMask[i] === 1 && rgba[i * 4 + 3] >= 16 && !(excludeMask && excludeMask[i] === 1)) {
+        strokeMask[i] = 1;
+      }
+    }
+  }
+
+  // Fill strictly enclosed interior details (e.g. text/highlights inside a brushed card/object)
+  // while keeping true canvas-background donut holes (e.g. inside ring/letter 'o') and excluded layers transparent
+  if (isWholeObjectAdd && width >= 4 && height >= 4) {
+    let minX = width;
+    let minY = height;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      for (let x = 0; x < width; x++) {
+        if (strokeMask[row + x]) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+
+    if (maxX >= minX && maxY >= minY) {
+      const bx0 = Math.max(0, minX - 1);
+      const by0 = Math.max(0, minY - 1);
+      const bx1 = Math.min(width - 1, maxX + 1);
+      const by1 = Math.min(height - 1, maxY + 1);
+      const bw = bx1 - bx0 + 1;
+      const bh = by1 - by0 + 1;
+      const subTotal = bw * bh;
+      const extReachable = new Uint8Array(subTotal);
+      const extQueue = new Int32Array(subTotal);
+      let eHead = 0;
+      let eTail = 0;
+
+      const trySeedExt = (lx: number, ly: number) => {
+        const sPos = ly * bw + lx;
+        if (extReachable[sPos]) return;
+        const gx = bx0 + lx;
+        const gy = by0 + ly;
+        const gPos = gy * width + gx;
+        if (strokeMask[gPos] === 0) {
+          extReachable[sPos] = 1;
+          extQueue[eTail++] = sPos;
+        }
+      };
+
+      for (let lx = 0; lx < bw; lx++) {
+        trySeedExt(lx, 0);
+        trySeedExt(lx, bh - 1);
+      }
+      for (let ly = 0; ly < bh; ly++) {
+        trySeedExt(0, ly);
+        trySeedExt(bw - 1, ly);
+      }
+
+      while (eHead < eTail) {
+        const sPos = extQueue[eHead++];
+        const lx = sPos % bw;
+        const ly = (sPos / bw) | 0;
+        const ns = [
+          lx > 0 ? sPos - 1 : -1,
+          lx < bw - 1 ? sPos + 1 : -1,
+          ly > 0 ? sPos - bw : -1,
+          ly < bh - 1 ? sPos + bw : -1,
+        ];
+        for (let i = 0; i < 4; i++) {
+          const nsPos = ns[i];
+          if (nsPos < 0 || extReachable[nsPos]) continue;
+          const nlx = nsPos % bw;
+          const nly = (nsPos / bw) | 0;
+          const gPos = (by0 + nly) * width + (bx0 + nlx);
+          if (strokeMask[gPos] === 0) {
+            extReachable[nsPos] = 1;
+            extQueue[eTail++] = nsPos;
+          }
+        }
+      }
+
+      const bgDonutTolSq = 16 * 16 * 3;
+      for (let ly = 0; ly < bh; ly++) {
+        for (let lx = 0; lx < bw; lx++) {
+          const sPos = ly * bw + lx;
+          if (extReachable[sPos]) continue;
+          const gPos = (by0 + ly) * width + (bx0 + lx);
+          if (strokeMask[gPos]) continue;
+          if (excludeMask && excludeMask[gPos] === 1) continue;
+          const gIdx = gPos * 4;
+          if (rgba[gIdx + 3] < 16) continue;
+
+          const isCanvasBgHole =
+            colorDistanceSq(rgba[gIdx], rgba[gIdx + 1], rgba[gIdx + 2], bg[0], bg[1], bg[2]) <=
+            bgDonutTolSq;
+          const ragIncluded = Boolean(ragGuideMask && ragGuideMask[gPos] === 1);
+          if (!isCanvasBgHole || ragIncluded) {
+            strokeMask[gPos] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Smooth tiny 1px pinholes and isolated 1px edge specks
+  cleanBinaryMaskSpecks(strokeMask, width, height);
+
+  // 3x3 majority contour smoothing on whole-object masks to remove 1-2px jagged edge bumps/notches
+  if (isWholeObjectAdd && width >= 4 && height >= 4) {
+    const smoothCopy = new Uint8Array(strokeMask);
     for (let y = 1; y < height - 1; y++) {
       const row = y * width;
       for (let x = 1; x < width - 1; x++) {
         const pos = row + x;
-        const sum =
-          copy[pos - 1] + copy[pos + 1] + copy[pos - width] + copy[pos + width];
-        if (copy[pos] === 0 && sum >= 3) strokeMask[pos] = 1;
+        if (excludeMask && excludeMask[pos] === 1) continue;
+        const n8 =
+          smoothCopy[pos - width - 1] +
+          smoothCopy[pos - width] +
+          smoothCopy[pos - width + 1] +
+          smoothCopy[pos - 1] +
+          smoothCopy[pos + 1] +
+          smoothCopy[pos + width - 1] +
+          smoothCopy[pos + width] +
+          smoothCopy[pos + width + 1];
+        if (smoothCopy[pos] === 1 && n8 <= 2) {
+          strokeMask[pos] = 0;
+        } else if (smoothCopy[pos] === 0 && n8 >= 6 && rgba[pos * 4 + 3] >= 16) {
+          strokeMask[pos] = 1;
+        }
       }
+    }
+  }
+
+  if (excludeMask) {
+    for (let i = 0; i < total; i++) {
+      if (excludeMask[i] === 1) strokeMask[i] = 0;
     }
   }
 
@@ -519,6 +760,7 @@ export function computeSmartBrushSelection(params: {
 /**
  * Pure RGBA compositing step for an ExtractedLayer's masks (selectionMask, restoredMask, erasedMask).
  * Guarantees:
+ * - Smart Brush selectionMask edges receive clean anti-aliased 1px feathering + color defringing.
  * - Erased pixels are always transparent (alpha = 0) on this layer.
  * - Restored pixels pull exact original RGBA from sourceCropData at exact coordinates.
  */
@@ -565,6 +807,10 @@ export function applyLayerMasksToRgba(params: {
           out[i * 4 + 3] = sourceCropRgba[i * 4 + 3];
         }
       }
+      // Smooth anti-aliased boundary contour + edge defringing so cutouts have crisp clean edges
+      const localBg = estimateBackgroundColor(sourceCropRgba, w, h);
+      featherAlphaMask(out, w, h, 2);
+      defringeEdges(out, w, h, localBg);
     }
   }
 

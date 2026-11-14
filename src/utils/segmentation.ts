@@ -766,7 +766,7 @@ export function applyTransparentCleanup(
 /**
  * Removes 1px isolated pinholes and 1px jagged background notches along edges.
  */
-function cleanBinaryMaskSpecks(mask: Uint8Array, width: number, height: number): void {
+export function cleanBinaryMaskSpecks(mask: Uint8Array, width: number, height: number): void {
   if (width < 4 || height < 4) return;
   const copy = new Uint8Array(mask);
   for (let y = 1; y < height - 1; y++) {
@@ -791,7 +791,7 @@ function cleanBinaryMaskSpecks(mask: Uint8Array, width: number, height: number):
  * Smooth Gaussian-weighted boundary anti-aliasing matte.
  * Only softens the immediate contour transition so object interiors stay 100% solid (alpha = 255).
  */
-function featherAlphaMask(
+export function featherAlphaMask(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
@@ -868,7 +868,7 @@ function featherAlphaMask(
   }
 }
 
-function defringeEdges(
+export function defringeEdges(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
@@ -929,7 +929,7 @@ interface LeafRegionStats {
   sumB: number;
 }
 
-interface RagSegmentationResult {
+export interface RagSegmentationResult {
   workW: number;
   workH: number;
   scaleX: number;
@@ -942,7 +942,7 @@ interface RagSegmentationResult {
   mergedObjects: Map<number, LeafRegionStats & { isMultiColor: boolean; leafIds: number[] }>;
 }
 
-function runObjectRagSegmentation(
+export function runObjectRagSegmentation(
   data: Uint8ClampedArray,
   width: number,
   height: number,
@@ -2000,4 +2000,192 @@ export function scanConnectedComponents(
   // Prioritize BIG objects first
   regions.sort((a, b) => b.area - a.area);
   return regions;
+}
+
+/**
+ * Resolves the complete RAG object(s) touched by a Smart Brush stroke and projects
+ * them back to full pixel resolution with Sobel-edge boundary refinement.
+ */
+export function buildRagObjectMaskAtPoints(
+  rag: RagSegmentationResult,
+  rgba: Uint8ClampedArray,
+  edgeMap: Uint16Array,
+  width: number,
+  height: number,
+  points: Array<{ x: number; y: number }>
+): Uint8Array | null {
+  if (width === 0 || height === 0 || points.length === 0) return null;
+
+  const hitCounts = new Map<number, number>();
+  let totalHits = 0;
+
+  for (const pt of points) {
+    const wx = Math.max(0, Math.min(rag.workW - 1, Math.floor(pt.x / rag.scaleX)));
+    const wy = Math.max(0, Math.min(rag.workH - 1, Math.floor(pt.y / rag.scaleY)));
+    let lid = rag.leafMap[wy * rag.workW + wx];
+
+    if (lid < 0) {
+      // Check immediate 3x3 work neighborhood if stroke grazed an outline/border
+      for (let dy = -1; dy <= 1 && lid < 0; dy++) {
+        for (let dx = -1; dx <= 1 && lid < 0; dx++) {
+          const nx = wx + dx;
+          const ny = wy + dy;
+          if (nx >= 0 && nx < rag.workW && ny >= 0 && ny < rag.workH) {
+            const candidate = rag.leafMap[ny * rag.workW + nx];
+            if (candidate >= 0) lid = candidate;
+          }
+        }
+      }
+    }
+
+    if (lid >= 0) {
+      const rootId = rag.mergedRootOfLeaf[lid];
+      hitCounts.set(rootId, (hitCounts.get(rootId) ?? 0) + 1);
+      totalHits += 1;
+    }
+  }
+
+  if (totalHits === 0 || hitCounts.size === 0) return null;
+
+  // Keep touched objects that represent significant stroke hits (avoid 1px grazing bleed)
+  let dominantRoot = -1;
+  let dominantCount = -1;
+  for (const [rootId, count] of hitCounts.entries()) {
+    if (count > dominantCount) {
+      dominantCount = count;
+      dominantRoot = rootId;
+    }
+  }
+
+  const selectedRoots = new Set<number>();
+  const minThreshold = Math.max(1, Math.floor(totalHits * 0.18));
+  for (const [rootId, count] of hitCounts.entries()) {
+    if (rootId === dominantRoot || count >= minThreshold) {
+      selectedRoots.add(rootId);
+    }
+  }
+
+  const selectedLeafIds = new Set<number>();
+  let minWx = rag.workW;
+  let maxWx = -1;
+  let minWy = rag.workH;
+  let maxWy = -1;
+
+  for (const rootId of selectedRoots) {
+    const grp = rag.mergedObjects.get(rootId);
+    if (!grp) continue;
+    for (const lid of grp.leafIds) selectedLeafIds.add(lid);
+    if (grp.minX < minWx) minWx = grp.minX;
+    if (grp.maxX > maxWx) maxWx = grp.maxX;
+    if (grp.minY < minWy) minWy = grp.minY;
+    if (grp.maxY > maxWy) maxWy = grp.maxY;
+  }
+
+  if (selectedLeafIds.size === 0 || maxWx < minWx || maxWy < minWy) return null;
+
+  const total = width * height;
+  const fullMask = new Uint8Array(total);
+  const pad = Math.max(3, Math.ceil(Math.max(rag.scaleX, rag.scaleY)) + 2);
+  const xStart = Math.max(0, Math.floor(minWx * rag.scaleX) - pad);
+  const yStart = Math.max(0, Math.floor(minWy * rag.scaleY) - pad);
+  const xEnd = Math.min(width - 1, Math.ceil((maxWx + 1) * rag.scaleX) + pad);
+  const yEnd = Math.min(height - 1, Math.ceil((maxWy + 1) * rag.scaleY) + pad);
+
+  const isSelectedWork = (wx: number, wy: number): boolean => {
+    if (wx < 0 || wx >= rag.workW || wy < 0 || wy >= rag.workH) return false;
+    const lid = rag.leafMap[wy * rag.workW + wx];
+    return lid >= 0 && selectedLeafIds.has(lid);
+  };
+
+  // Mark upscaled object region and snap rim pixels cleanly at full resolution using Sobel edges
+  const scaleGrow = Math.max(1, Math.round(Math.max(rag.scaleX, rag.scaleY)));
+  const bg = rag.bg;
+  const strictBgDistSq = 14 * 14 * 3;
+  const frontier: number[] = [];
+
+  for (let y = yStart; y <= yEnd; y++) {
+    const wy = Math.min(rag.workH - 1, Math.floor(y / rag.scaleY));
+    const row = y * width;
+    for (let x = xStart; x <= xEnd; x++) {
+      const wx = Math.min(rag.workW - 1, Math.floor(x / rag.scaleX));
+      if (!isSelectedWork(wx, wy)) continue;
+
+      const pos = row + x;
+      if (rgba[pos * 4 + 3] < 16) continue;
+
+      // Pixels strictly interior at working grid (all 4 work neighbors belong to object)
+      // are immediately trusted; perimeter pixels near edge stay on frontier for Sobel snap.
+      const interiorWork =
+        isSelectedWork(wx - 1, wy) &&
+        isSelectedWork(wx + 1, wy) &&
+        isSelectedWork(wx, wy - 1) &&
+        isSelectedWork(wx, wy + 1);
+
+      if (interiorWork || scaleGrow <= 1) {
+        fullMask[pos] = 1;
+        if (!interiorWork) frontier.push(pos);
+      } else {
+        // Keep edge pixel only if clearly distinct from canvas background
+        const pIdx = pos * 4;
+        const dBg = colorDistanceSq(rgba[pIdx], rgba[pIdx + 1], rgba[pIdx + 2], bg[0], bg[1], bg[2]);
+        if (dBg > 20 * 20 * 3) {
+          fullMask[pos] = 1;
+          frontier.push(pos);
+        }
+      }
+    }
+  }
+
+  // Dilate/snap outward up to `scaleGrow` pixels along low-edge regions matching object neighbors
+  const distFromCore = new Int16Array(total).fill(-1);
+  for (let i = 0; i < frontier.length; i++) {
+    distFromCore[frontier[i]] = 0;
+  }
+  let head = 0;
+  const snapStepTolSq = 24 * 24 * 3;
+  const maxExpand = scaleGrow + 1;
+
+  while (head < frontier.length) {
+    const pos = frontier[head++];
+    const d = distFromCore[pos];
+    if (d >= maxExpand) continue;
+
+    const px = pos % width;
+    const py = (pos / width) | 0;
+    const pIdx = pos * 4;
+    const pr = rgba[pIdx];
+    const pg = rgba[pIdx + 1];
+    const pb = rgba[pIdx + 2];
+    const pBgDist = colorDistanceSq(pr, pg, pb, bg[0], bg[1], bg[2]);
+
+    const ns = [
+      px > xStart ? pos - 1 : -1,
+      px < xEnd ? pos + 1 : -1,
+      py > yStart ? pos - width : -1,
+      py < yEnd ? pos + width : -1,
+    ];
+    for (let i = 0; i < 4; i++) {
+      const nPos = ns[i];
+      if (nPos < 0 || fullMask[nPos] === 1) continue;
+      const nIdx = nPos * 4;
+      if (rgba[nIdx + 3] < 16) continue;
+      if (edgeMap[nPos] >= 30) continue;
+
+      const nr = rgba[nIdx];
+      const ng = rgba[nIdx + 1];
+      const nb = rgba[nIdx + 2];
+      const dBg = colorDistanceSq(nr, ng, nb, bg[0], bg[1], bg[2]);
+      if (dBg <= 22 * 22 * 3 && pBgDist > dBg * 1.35) {
+        continue;
+      }
+      if (colorDistanceSq(nr, ng, nb, pr, pg, pb) <= snapStepTolSq) {
+        fullMask[nPos] = 1;
+        distFromCore[nPos] = d + 1;
+        frontier.push(nPos);
+      }
+    }
+  }
+
+  cleanBinaryMaskSpecks(fullMask, width, height);
+  return fullMask;
 }

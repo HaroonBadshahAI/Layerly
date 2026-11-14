@@ -55,7 +55,8 @@ interface CanvasWorkspaceProps {
   onSmartBrushCommit: (
     points: Array<{ x: number; y: number }>,
     mode: 'add' | 'subtract',
-    brushSize: number
+    brushSize: number,
+    autoCompleteObject: boolean
   ) => void;
   onExtractSmartBrushSelection: () => void;
   onClearSmartBrushSelection: () => void;
@@ -141,6 +142,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   const [brushMode, setBrushMode] = useState<'add' | 'subtract'>('add');
   const [brushSize, setBrushSize] = useState<number>(28);
+  const [autoCompleteObject, setAutoCompleteObject] = useState<boolean>(true);
   const [eraserSize, setEraserSize] = useState<number>(24);
   const [dimOtherLayers, setDimOtherLayers] = useState<boolean>(true);
   const [cursorImgPos, setCursorImgPos] = useState<{ x: number; y: number } | null>(null);
@@ -347,7 +349,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         setIsBrushDragging(false);
         setStrokeDrawTick((t) => t + 1);
         if (pts.length > 0) {
-          latestCallbacksRef.current.onSmartBrushCommit(pts, brushMode, brushSize);
+          latestCallbacksRef.current.onSmartBrushCommit(
+            pts,
+            brushMode,
+            brushSize,
+            autoCompleteObject
+          );
         }
         return;
       }
@@ -381,6 +388,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     isErasingDragging,
     brushMode,
     brushSize,
+    autoCompleteObject,
     eraserSize,
   ]);
 
@@ -657,7 +665,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     toolMode === 'smart-select'
       ? 'Click any object, card, or shape to extract a transparent layer'
       : toolMode === 'smart-brush'
-      ? 'Paint over any object to snap to its boundaries, refine with +/-, then Extract Layer'
+      ? autoCompleteObject
+        ? 'Brush any part of an object to automatically select the complete object with clean edges'
+        : 'Paint locally to refine boundaries with +/-, then Extract Layer'
       : toolMode === 'manual-crop'
       ? 'Drag across any region to crop a clean transparent cutout'
       : toolMode === 'eraser'
@@ -917,6 +927,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 {brushSize}px
               </span>
             </div>
+
+            <label className="flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoCompleteObject}
+                onChange={(e) => setAutoCompleteObject(e.target.checked)}
+                className="accent-orange-500 rounded cursor-pointer"
+              />
+              Auto-Object
+            </label>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -939,7 +959,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               </>
             ) : (
               <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                Paint over an object to create a boundary-aware selection
+                {autoCompleteObject
+                  ? 'Brush any small part of an object to cover and select the whole object'
+                  : 'Paint locally to adjust selection boundaries'}
               </span>
             )}
           </div>
