@@ -10,6 +10,11 @@
 
   body {
     font-family: var(--font-sans);
+    background-color: #F4F4F5;
+    color: #18181B;
+  }
+
+  html.dark body {
     background-color: #090A0D;
     color: #F4F5F7;
   }
@@ -25,23 +30,32 @@
 }
 
 .checkerboard-bg {
+  background-color: #E4E4E7;
+  background-image:
+    linear-gradient(45deg, #D4D4D8 25%, transparent 25%),
+    linear-gradient(-45deg, #D4D4D8 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #D4D4D8 75%),
+    linear-gradient(-45deg, transparent 75%, #D4D4D8 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+html.dark .checkerboard-bg {
   background-color: #111319;
   background-image:
     linear-gradient(45deg, #171A22 25%, transparent 25%),
     linear-gradient(-45deg, #171A22 25%, transparent 25%),
     linear-gradient(45deg, transparent 75%, #171A22 75%),
     linear-gradient(-45deg, transparent 75%, #171A22 75%);
-  background-size: 16px 16px;
-  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
 
 .checkerboard-light {
-  background-color: #E5E7EB;
+  background-color: #F4F4F5;
   background-image:
-    linear-gradient(45deg, #D1D5DB 25%, transparent 25%),
-    linear-gradient(-45deg, #D1D5DB 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #D1D5DB 75%),
-    linear-gradient(-45deg, transparent 75%, #D1D5DB 75%);
+    linear-gradient(45deg, #E4E4E7 25%, transparent 25%),
+    linear-gradient(-45deg, #E4E4E7 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #E4E4E7 75%),
+    linear-gradient(-45deg, transparent 75%, #E4E4E7 75%);
   background-size: 14px 14px;
   background-position: 0 0, 0 7px, 7px -7px, -7px 0;
 }
@@ -55,9 +69,16 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(24, 24, 27, 0.18);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
+  background: rgba(24, 24, 27, 0.34);
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+}
+html.dark ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.28);
 }

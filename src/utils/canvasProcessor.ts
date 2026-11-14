@@ -18,6 +18,7 @@ import {
 } from './segmentation';
 import { analyzeLayersToCodeSpec } from './imageToCode';
 import { generateRemotionCode, sanitizeLayerFilename } from './remotionCodegen';
+import { applyLayerMasksToRgba, computeBrushEdgeMap } from './layerMasks';
 
 export interface LoadedSourceCanvas {
   canvas: HTMLCanvasElement;
@@ -26,6 +27,17 @@ export interface LoadedSourceCanvas {
   width: number;
   height: number;
   bgColor: [number, number, number];
+}
+
+const sourceEdgeMapCache = new WeakMap<LoadedSourceCanvas, Uint16Array>();
+
+export function getSourceEdgeMap(source: LoadedSourceCanvas): Uint16Array {
+  let cached = sourceEdgeMapCache.get(source);
+  if (!cached) {
+    cached = computeBrushEdgeMap(source.imageData.data, source.width, source.height);
+    sourceEdgeMapCache.set(source, cached);
+  }
+  return cached;
 }
 
 export async function loadImageToCanvas(url: string): Promise<LoadedSourceCanvas> {
@@ -81,14 +93,17 @@ export function normalizedBoxToPixelBox(
   };
 }
 
-/**
- * Renders a transparent PNG Data URL for a given bounding box & cleanup configuration.
- */
-export function renderLayerTransparentPng(
+export type LayerMaskSet = Pick<
+  ExtractedLayer,
+  'isParentBase' | 'selectionMask' | 'erasedMask' | 'restoredMask'
+>;
+
+export function renderLayerRgbaBuffer(
   source: LoadedSourceCanvas,
   bbox: PixelBox,
-  cleanup: CleanupOptions
-): string {
+  cleanup: CleanupOptions,
+  masks?: LayerMaskSet
+): { rgba: Uint8ClampedArray; width: number; height: number; dataUrl: string } {
   const x = Math.max(0, Math.min(source.width - 1, Math.round(bbox.x)));
   const y = Math.max(0, Math.min(source.height - 1, Math.round(bbox.y)));
   const w = Math.max(1, Math.min(source.width - x, Math.round(bbox.width)));
@@ -98,7 +113,9 @@ export function renderLayerTransparentPng(
   cropCanvas.width = w;
   cropCanvas.height = h;
   const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
-  if (!cropCtx) return '';
+  if (!cropCtx) {
+    return { rgba: new Uint8ClampedArray(w * h * 4), width: w, height: h, dataUrl: '' };
+  }
 
   const rawCrop = source.ctx.getImageData(x, y, w, h);
   const cleanedPixels = applyTransparentCleanup(rawCrop.data, w, h, {
@@ -106,9 +123,43 @@ export function renderLayerTransparentPng(
     bgColor: cleanup.bgColor ?? source.bgColor,
   });
 
-  const outData = new ImageData(new Uint8ClampedArray(cleanedPixels), w, h);
-  cropCtx.putImageData(outData, 0, 0);
-  return cropCanvas.toDataURL('image/png');
+  const finalPixels =
+    masks &&
+    (masks.isParentBase ||
+      masks.selectionMask ||
+      masks.erasedMask ||
+      masks.restoredMask)
+      ? applyLayerMasksToRgba({
+          cleanedCropRgba: cleanedPixels,
+          sourceCropRgba: rawCrop.data,
+          bbox: { x, y, width: w, height: h },
+          isParentBase: masks.isParentBase,
+          selectionMask: masks.selectionMask,
+          restoredMask: masks.restoredMask,
+          erasedMask: masks.erasedMask,
+        })
+      : cleanedPixels;
+
+  const rgbaCopy = new Uint8ClampedArray(finalPixels);
+  cropCtx.putImageData(new ImageData(rgbaCopy, w, h), 0, 0);
+  return {
+    rgba: rgbaCopy,
+    width: w,
+    height: h,
+    dataUrl: cropCanvas.toDataURL('image/png'),
+  };
+}
+
+/**
+ * Renders a transparent PNG Data URL for a given bounding box, cleanup options, and optional layer masks.
+ */
+export function renderLayerTransparentPng(
+  source: LoadedSourceCanvas,
+  bbox: PixelBox,
+  cleanup: CleanupOptions,
+  masks?: LayerMaskSet
+): string {
+  return renderLayerRgbaBuffer(source, bbox, cleanup, masks).dataUrl;
 }
 
 /**

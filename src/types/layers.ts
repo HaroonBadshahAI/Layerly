@@ -29,6 +29,8 @@ export type ExitEffect = 'none' | 'fade-out' | 'slide-down' | 'scale-out';
 
 export type ScanFilterMode = 'all' | 'ui-element' | 'shape' | 'object';
 
+export type AppTheme = 'dark' | 'light';
+
 export interface NormalizedBox {
   /** 0..1000 normalized coordinates */
   ymin: number;
@@ -42,6 +44,13 @@ export interface PixelBox {
   y: number;
   width: number;
   height: number;
+}
+
+export interface LayerMaskRegion {
+  /** Bounding box in source image pixel coordinates */
+  bbox: PixelBox;
+  /** Run-length encoded binary mask (alternating runs starting with 0 count) */
+  rle: number[];
 }
 
 export interface CleanupOptions {
@@ -90,7 +99,17 @@ export interface ExtractedLayer {
   visible: boolean;
   locked: boolean;
   confidence: number;
-  sourceMethod: 'ai-scan' | 'shape-scan' | 'smart-select' | 'manual-crop';
+  sourceMethod: 'ai-scan' | 'shape-scan' | 'smart-select' | 'smart-brush' | 'manual-crop' | 'parent-base';
+  /** Optional parent layer ID for child crops and non-destructive pixel restoration */
+  parentLayerId?: string | null;
+  /** Marks an auto-created parent base layer holding pixels restored from erased child layers */
+  isParentBase?: boolean;
+  /** Exact Smart Brush selection region mask in source coordinates */
+  selectionMask?: LayerMaskRegion;
+  /** Pixels erased from this layer (always rendered transparent in this layer) */
+  erasedMask?: LayerMaskRegion;
+  /** Pixels restored to this parent layer at exact original source coordinates */
+  restoredMask?: LayerMaskRegion;
   cleanup: CleanupOptions;
   motion: MotionConfig;
   /** Base64 transparent PNG data URL */
@@ -156,4 +175,3 @@ export interface CodeSceneSpec {
   theme: MotionStyleTheme;
   elements: AnalyzedLayerCodeSpec[];
 }
-

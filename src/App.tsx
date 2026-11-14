@@ -1,35 +1,43 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Layers, Play, Code2, Download, AlertCircle, Info, X } from 'lucide-react';
+import { Layers, Play, Code2, Download, AlertCircle, Info, Sun, Moon, X } from 'lucide-react';
 import type {
+  AppTheme,
   CleanupOptions,
   CodeSceneSpec,
   CompositionConfig,
   ExtractedLayer,
+  LayerMaskRegion,
   MotionConfig,
   MotionStyleTheme,
   PixelBox,
   ScanFilterMode,
   SourceImageAsset,
 } from './types/layers';
-import {
-  DEFAULT_FLIGHT_ASSET_URL,
-  DEFAULT_STITCH_ASSET_URL,
-  SAMPLE_SCENES,
-  createShapesAndUiSampleUrl,
-} from './utils/presets';
+import { DEFAULT_STITCH_ASSET_URL, SAMPLE_SCENES } from './utils/presets';
 import {
   analyzeManualCropBox,
   analyzeSourceToCodeSpec,
   downloadDataUrl,
   exportRemotionZipBundle,
+  getSourceEdgeMap,
   loadImageToCanvas,
   normalizedBoxToPixelBox,
+  renderLayerRgbaBuffer,
   renderLayerTransparentPng,
   runLocalShapeScan,
   runLocalSmartSelect,
   type LoadedSourceCanvas,
 } from './utils/canvasProcessor';
-import { findDuplicateCroppedLayer } from './utils/segmentation';
+import { classifyGeometry, findDuplicateCroppedLayer } from './utils/segmentation';
+import {
+  computeEraserTransferMasks,
+  computeSmartBrushSelection,
+  createMaskRegionFromFullMask,
+  createMaskRegionFromSubMask,
+  decodeMaskRegionIntoBox,
+  maskRegionsEqual,
+  mergeMaskRegions,
+} from './utils/layerMasks';
 import { generateRealCodeFromSpec, type CodeOutputFormat } from './utils/imageToCode';
 import { parseGeminiApiError } from './utils/aiErrors';
 import { exportCompositionToMp4 } from './utils/videoRenderer';
@@ -59,6 +67,105 @@ interface StudioSnapshot {
   layers: ExtractedLayer[];
   selectedLayerId: string | null;
   compConfig: CompositionConfig;
+  activeSelectionMask: LayerMaskRegion | null;
+}
+
+function boxesEqual(a: PixelBox, b: PixelBox): boolean {
+  return (
+    a.x === b.x &&
+    a.y === b.y &&
+    a.width === b.width &&
+    a.height === b.height
+  );
+}
+
+function cleanupEqual(a: CleanupOptions, b: CleanupOptions): boolean {
+  return (
+    a.tolerance === b.tolerance &&
+    a.edgeFeather === b.edgeFeather &&
+    a.punchInteriorHoles === b.punchInteriorHoles &&
+    a.preserveEnclosedChildren === b.preserveEnclosedChildren &&
+    a.defringe === b.defringe &&
+    Boolean(a.useLocalCropBg) === Boolean(b.useLocalCropBg) &&
+    Boolean(a.preserveMultiColorObject) === Boolean(b.preserveMultiColorObject) &&
+    a.seedPoint?.x === b.seedPoint?.x &&
+    a.seedPoint?.y === b.seedPoint?.y
+  );
+}
+
+function motionEqual(a: MotionConfig, b: MotionConfig): boolean {
+  return (
+    a.preset === b.preset &&
+    a.startFrame === b.startFrame &&
+    a.durationFrames === b.durationFrames &&
+    a.damping === b.damping &&
+    a.stiffness === b.stiffness &&
+    a.distancePx === b.distancePx &&
+    a.rotationDeg === b.rotationDeg &&
+    a.loopEffect === b.loopEffect &&
+    a.loopIntensity === b.loopIntensity &&
+    a.exitEffect === b.exitEffect
+  );
+}
+
+function layersEqual(a: ExtractedLayer, b: ExtractedLayer): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.category === b.category &&
+    a.shape === b.shape &&
+    a.zIndex === b.zIndex &&
+    a.visible === b.visible &&
+    a.locked === b.locked &&
+    (a.parentLayerId ?? null) === (b.parentLayerId ?? null) &&
+    Boolean(a.isParentBase) === Boolean(b.isParentBase) &&
+    boxesEqual(a.bbox, b.bbox) &&
+    cleanupEqual(a.cleanup, b.cleanup) &&
+    motionEqual(a.motion, b.motion) &&
+    maskRegionsEqual(a.selectionMask, b.selectionMask) &&
+    maskRegionsEqual(a.erasedMask, b.erasedMask) &&
+    maskRegionsEqual(a.restoredMask, b.restoredMask)
+  );
+}
+
+function areSnapshotsEqual(a: StudioSnapshot, b: StudioSnapshot): boolean {
+  if (a === b) return true;
+  if (a.selectedLayerId !== b.selectedLayerId) return false;
+  if (
+    !maskRegionsEqual(
+      a.activeSelectionMask ?? undefined,
+      b.activeSelectionMask ?? undefined
+    )
+  ) {
+    return false;
+  }
+  const ca = a.compConfig;
+  const cb = b.compConfig;
+  if (
+    ca.width !== cb.width ||
+    ca.height !== cb.height ||
+    ca.fps !== cb.fps ||
+    ca.durationInFrames !== cb.durationInFrames ||
+    ca.backgroundType !== cb.backgroundType ||
+    ca.customBgColor !== cb.customBgColor ||
+    ca.staggerFrames !== cb.staggerFrames
+  ) {
+    return false;
+  }
+  if (a.layers.length !== b.layers.length) return false;
+  for (let i = 0; i < a.layers.length; i++) {
+    if (!layersEqual(a.layers[i], b.layers[i])) return false;
+  }
+  return true;
+}
+
+function getLayerMaskSet(layer: ExtractedLayer) {
+  return {
+    isParentBase: layer.isParentBase,
+    selectionMask: layer.selectionMask,
+    erasedMask: layer.erasedMask,
+    restoredMask: layer.restoredMask,
+  };
 }
 
 const INITIAL_COMP_CONFIG: CompositionConfig = {
@@ -91,6 +198,24 @@ function nextLayerId(): string {
 }
 
 export default function App() {
+  const [theme, setTheme] = useState<AppTheme>(() => {
+    try {
+      const saved = localStorage.getItem('layermotion:theme');
+      return saved === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem('layermotion:theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('canvas');
   const [toolMode, setToolMode] = useState<CanvasToolMode>('smart-select');
   const [leftSidebarOpen, setLeftSidebarOpen] = useState<boolean>(() =>
@@ -121,6 +246,7 @@ export default function App() {
       layers: [],
       selectedLayerId: null,
       compConfig: INITIAL_COMP_CONFIG,
+      activeSelectionMask: null,
     })
   );
   const historyRef = useRef(history);
@@ -131,6 +257,7 @@ export default function App() {
   const layers = history.present.layers;
   const selectedLayerId = history.present.selectedLayerId;
   const compConfig = history.present.compConfig;
+  const activeSelectionMask = history.present.activeSelectionMask;
   const layersRef = useRef<ExtractedLayer[]>(layers);
   layersRef.current = layers;
 
@@ -144,7 +271,10 @@ export default function App() {
     ) => {
       setHistory((prev) => {
         const nextSnap = updater(prev.present);
-        const nextHistory = pushHistory(prev, nextSnap, options);
+        const nextHistory = pushHistory(prev, nextSnap, {
+          areEqual: areSnapshotsEqual,
+          ...options,
+        });
         historyRef.current = nextHistory;
         return nextHistory;
       });
@@ -243,7 +373,7 @@ export default function App() {
     blurIfDisabled();
   }, []);
 
-  // Global Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z / Ctrl+Y shortcuts
+  // Global Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z / Ctrl+Y shortcuts (capture phase so canvas/focus never blocks them)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
@@ -271,8 +401,8 @@ export default function App() {
       }
     };
 
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [handleUndo, handleRedo]);
 
   const buildLayerFromSpec = useCallback(
@@ -288,6 +418,11 @@ export default function App() {
         sourceMethod: ExtractedLayer['sourceMethod'];
         cleanup?: Partial<CleanupOptions>;
         confidence?: number;
+        parentLayerId?: string | null;
+        isParentBase?: boolean;
+        selectionMask?: LayerMaskRegion;
+        erasedMask?: LayerMaskRegion;
+        restoredMask?: LayerMaskRegion;
       },
       startFrame: number
     ): ExtractedLayer => {
@@ -302,7 +437,13 @@ export default function App() {
         useLocalCropBg: spec.cleanup?.useLocalCropBg,
         preserveMultiColorObject: spec.cleanup?.preserveMultiColorObject,
       };
-      const previewDataUrl = renderLayerTransparentPng(loaded, spec.bbox, cleanup);
+      const masks = {
+        isParentBase: spec.isParentBase,
+        selectionMask: spec.selectionMask,
+        erasedMask: spec.erasedMask,
+        restoredMask: spec.restoredMask,
+      };
+      const previewDataUrl = renderLayerTransparentPng(loaded, spec.bbox, cleanup, masks);
 
       return {
         id: nextLayerId(),
@@ -315,6 +456,11 @@ export default function App() {
         locked: false,
         confidence: spec.confidence ?? 0.94,
         sourceMethod: spec.sourceMethod,
+        parentLayerId: spec.parentLayerId ?? null,
+        isParentBase: spec.isParentBase,
+        selectionMask: spec.selectionMask,
+        erasedMask: spec.erasedMask,
+        restoredMask: spec.restoredMask,
         cleanup,
         motion: {
           preset: spec.preset,
@@ -447,9 +593,10 @@ export default function App() {
             layers: initialLayers,
             selectedLayerId: initialLayers[initialLayers.length - 1]?.id ?? null,
             compConfig: nextConfig,
+            activeSelectionMask: null,
           });
         } else {
-          // Run deterministic shape & object scan for custom or Shapes & UI sample
+          // Run deterministic shape & object scan for custom uploaded images
           const detected = runLocalShapeScan(loaded, 38);
           const scannedLayers = detected.map((reg, idx) => {
             const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
@@ -484,6 +631,7 @@ export default function App() {
             layers: scannedLayers,
             selectedLayerId: scannedLayers[0]?.id ?? null,
             compConfig: nextConfig,
+            activeSelectionMask: null,
           });
         }
       } catch (err) {
@@ -507,26 +655,14 @@ export default function App() {
     );
   }, [loadSourceUrl]);
 
-  const handleSelectSample = (sampleId: string) => {
-    setActiveSampleId(sampleId);
-    if (sampleId === 'google-stitch-thumbnail') {
-      void loadSourceUrl(
-        DEFAULT_STITCH_ASSET_URL,
-        'Google Stitch — Build UI with AI',
-        'google-stitch-thumbnail',
-        'google-stitch-thumbnail'
-      );
-    } else if (sampleId === 'flight-boarding-card') {
-      void loadSourceUrl(
-        DEFAULT_FLIGHT_ASSET_URL,
-        'Flight Confirmation Graphic',
-        'flight-boarding-card',
-        'flight-boarding-card'
-      );
-    } else if (sampleId === 'ui-shapes-board') {
-      const shapesUrl = createShapesAndUiSampleUrl();
-      void loadSourceUrl(shapesUrl, 'UI & Geometric Shapes', 'ui-shapes-board');
-    }
+  const handleResetDefaultSource = () => {
+    setActiveSampleId('google-stitch-thumbnail');
+    void loadSourceUrl(
+      DEFAULT_STITCH_ASSET_URL,
+      'Google Stitch — Build UI with AI',
+      'google-stitch-thumbnail',
+      'google-stitch-thumbnail'
+    );
   };
 
   const handleUploadFile = (file: File) => {
@@ -781,6 +917,76 @@ export default function App() {
     }
   };
 
+  const findEnclosingParentLayer = (
+    childBox: PixelBox,
+    existingLayers: ExtractedLayer[],
+    excludeId?: string
+  ): ExtractedLayer | null => {
+    const childArea = Math.max(1, childBox.width * childBox.height);
+    let best: ExtractedLayer | null = null;
+    let bestArea = Infinity;
+    for (const candidate of existingLayers) {
+      if (candidate.id === excludeId || candidate.isParentBase || !candidate.visible) continue;
+      const candArea = candidate.bbox.width * candidate.bbox.height;
+      if (candArea < childArea * 1.35) continue;
+      const ix1 = Math.max(childBox.x, candidate.bbox.x);
+      const iy1 = Math.max(childBox.y, candidate.bbox.y);
+      const ix2 = Math.min(childBox.x + childBox.width, candidate.bbox.x + candidate.bbox.width);
+      const iy2 = Math.min(childBox.y + childBox.height, candidate.bbox.y + candidate.bbox.height);
+      if (ix2 <= ix1 || iy2 <= iy1) continue;
+      const interArea = (ix2 - ix1) * (iy2 - iy1);
+      if (interArea >= childArea * 0.7 && candArea < bestArea) {
+        best = candidate;
+        bestArea = candArea;
+      }
+    }
+    return best;
+  };
+
+  const carveChildFromParentLayer = (
+    loaded: LoadedSourceCanvas,
+    existingLayers: ExtractedLayer[],
+    childLayer: ExtractedLayer,
+    parentId: string
+  ): ExtractedLayer[] => {
+    const { rgba, width, height } = renderLayerRgbaBuffer(
+      loaded,
+      childLayer.bbox,
+      childLayer.cleanup,
+      getLayerMaskSet(childLayer)
+    );
+    const opaqueSubMask = new Uint8Array(width * height);
+    for (let i = 0; i < width * height; i++) {
+      if (rgba[i * 4 + 3] > 8) opaqueSubMask[i] = 1;
+    }
+    const childRegion = createMaskRegionFromSubMask(opaqueSubMask, childLayer.bbox);
+    if (!childRegion) return existingLayers;
+
+    return existingLayers.map((layer) => {
+      if (layer.id !== parentId) return layer;
+      const nextErased = mergeMaskRegions(layer.erasedMask, childRegion, 'union');
+      const nextRestored = mergeMaskRegions(layer.restoredMask, childRegion, 'subtract');
+      const nextMasks = {
+        isParentBase: layer.isParentBase,
+        selectionMask: layer.selectionMask,
+        erasedMask: nextErased,
+        restoredMask: nextRestored,
+      };
+      const previewDataUrl = renderLayerTransparentPng(
+        loaded,
+        layer.bbox,
+        layer.cleanup,
+        nextMasks
+      );
+      return {
+        ...layer,
+        erasedMask: nextErased,
+        restoredMask: nextRestored,
+        previewDataUrl,
+      };
+    });
+  };
+
   const handleSmartSelectClick = async (pxX: number, pxY: number) => {
     const loaded = sourceCanvasRef.current;
     if (!loaded) return;
@@ -814,6 +1020,7 @@ export default function App() {
     let createdId: string | null = null;
     if (localReg) {
       const isObj = localReg.category === 'object' || Boolean(localReg.isMultiColorObject);
+      const enclosingParent = findEnclosingParentLayer(localReg.bbox, current);
       const localLayer = buildLayerFromSpec(
         loaded,
         {
@@ -828,6 +1035,7 @@ export default function App() {
           zIndex: maxZ + 1,
           preset: isObj ? 'scale-fade' : 'pop-spring',
           sourceMethod: 'smart-select',
+          parentLayerId: enclosingParent?.id ?? null,
           cleanup: {
             seedPoint: localReg.seedPoint,
             preserveEnclosedChildren: true,
@@ -838,11 +1046,16 @@ export default function App() {
         current.length * compConfig.staggerFrames
       );
       createdId = localLayer.id;
-      commitSnapshot((curr) => ({
-        ...curr,
-        layers: [...curr.layers, localLayer],
-        selectedLayerId: localLayer.id,
-      }));
+      commitSnapshot((curr) => {
+        const updatedBase = enclosingParent
+          ? carveChildFromParentLayer(loaded, curr.layers, localLayer, enclosingParent.id)
+          : curr.layers;
+        return {
+          ...curr,
+          layers: [...updatedBase, localLayer],
+          selectedLayerId: localLayer.id,
+        };
+      });
     }
 
     const totalPixels = Math.max(1, loaded.width * loaded.height);
@@ -998,6 +1211,7 @@ export default function App() {
     const analysis = analyzeManualCropBox(loaded, bbox);
     const maxZ = layersRef.current.reduce((m, l) => Math.max(m, l.zIndex), 0);
     const labelShape = analysis.shape.charAt(0).toUpperCase() + analysis.shape.slice(1);
+    const enclosingParent = findEnclosingParentLayer(bbox, layersRef.current);
     const created = buildLayerFromSpec(
       loaded,
       {
@@ -1011,14 +1225,291 @@ export default function App() {
             ? 'pop-spring'
             : 'scale-fade',
         sourceMethod: 'manual-crop',
+        parentLayerId: enclosingParent?.id ?? null,
         cleanup: analysis.cleanup,
       },
       layersRef.current.length * compConfig.staggerFrames
     );
+    commitSnapshot((curr) => {
+      const updatedBase = enclosingParent
+        ? carveChildFromParentLayer(loaded, curr.layers, created, enclosingParent.id)
+        : curr.layers;
+      return {
+        ...curr,
+        layers: [...updatedBase, created],
+        selectedLayerId: created.id,
+      };
+    });
+  };
+
+  const handleSmartBrushCommit = (
+    points: Array<{ x: number; y: number }>,
+    mode: 'add' | 'subtract',
+    brushSize: number
+  ) => {
+    const loaded = sourceCanvasRef.current;
+    if (!loaded || points.length === 0) return;
+    setErrorBanner(null);
+    setInfoBanner(null);
+
+    const edgeMap = getSourceEdgeMap(loaded);
+    const fullBox: PixelBox = { x: 0, y: 0, width: loaded.width, height: loaded.height };
+    const existingMask = historyRef.current.present.activeSelectionMask
+      ? decodeMaskRegionIntoBox(historyRef.current.present.activeSelectionMask, fullBox)
+      : null;
+
+    const nextFullMask = computeSmartBrushSelection({
+      rgba: loaded.imageData.data,
+      edgeMap,
+      width: loaded.width,
+      height: loaded.height,
+      points,
+      brushSize,
+      mode,
+      existingMask,
+    });
+
+    const nextRegion = createMaskRegionFromFullMask(
+      nextFullMask,
+      loaded.width,
+      loaded.height
+    ) ?? null;
+
     commitSnapshot((curr) => ({
       ...curr,
-      layers: [...curr.layers, created],
-      selectedLayerId: created.id,
+      activeSelectionMask: nextRegion,
+    }));
+  };
+
+  const handleClearSmartBrushSelection = () => {
+    if (!historyRef.current.present.activeSelectionMask) return;
+    commitSnapshot((curr) => ({
+      ...curr,
+      activeSelectionMask: null,
+    }));
+  };
+
+  const handleExtractSmartBrushSelection = () => {
+    const loaded = sourceCanvasRef.current;
+    const region = historyRef.current.present.activeSelectionMask;
+    if (!loaded || !region) return;
+    setErrorBanner(null);
+    setInfoBanner(null);
+
+    const bbox = region.bbox;
+    const subMask = decodeMaskRegionIntoBox(region, bbox);
+    const geo = subMask
+      ? classifyGeometry(subMask, bbox.width, bbox.height)
+      : { category: 'object' as const, shape: 'organic' as const };
+
+    const maxZ = layersRef.current.reduce((m, l) => Math.max(m, l.zIndex), 0);
+    const enclosingParent = findEnclosingParentLayer(bbox, layersRef.current);
+    const labelShape = geo.shape.charAt(0).toUpperCase() + geo.shape.slice(1);
+
+    const created = buildLayerFromSpec(
+      loaded,
+      {
+        name: `Brush ${labelShape} ${layersRef.current.length + 1}`,
+        category: geo.category,
+        shape: geo.shape,
+        bbox,
+        zIndex: maxZ + 1,
+        preset: geo.shape === 'circle' || geo.shape === 'pill' ? 'pop-spring' : 'scale-fade',
+        sourceMethod: 'smart-brush',
+        parentLayerId: enclosingParent?.id ?? null,
+        selectionMask: region,
+        cleanup: {
+          tolerance: 0,
+          edgeFeather: 0,
+          punchInteriorHoles: false,
+          preserveEnclosedChildren: true,
+          defringe: false,
+          preserveMultiColorObject: true,
+        },
+      },
+      layersRef.current.length * compConfig.staggerFrames
+    );
+
+    commitSnapshot((curr) => {
+      const updatedBase = enclosingParent
+        ? carveChildFromParentLayer(loaded, curr.layers, created, enclosingParent.id)
+        : curr.layers;
+      return {
+        ...curr,
+        layers: [...updatedBase, created],
+        selectedLayerId: created.id,
+        activeSelectionMask: null,
+      };
+    });
+  };
+
+  const handleLayerEraseCommit = (
+    layerId: string,
+    strokePoints: Array<{ x: number; y: number }>,
+    eraserSize: number
+  ) => {
+    const loaded = sourceCanvasRef.current;
+    if (!loaded || strokePoints.length === 0) return;
+
+    const currentLayers = layersRef.current;
+    const targetLayer = currentLayers.find((l) => l.id === layerId);
+    if (!targetLayer) return;
+
+    setErrorBanner(null);
+    setInfoBanner(null);
+
+    const { rgba } = renderLayerRgbaBuffer(
+      loaded,
+      targetLayer.bbox,
+      targetLayer.cleanup,
+      getLayerMaskSet(targetLayer)
+    );
+
+    // Resolve parent layer: explicit parent -> enclosing/base layer -> create Parent Base Layer
+    let parentLayer: ExtractedLayer | undefined = targetLayer.parentLayerId
+      ? currentLayers.find(
+          (l) => l.id === targetLayer.parentLayerId && l.id !== targetLayer.id
+        )
+      : undefined;
+
+    if (!parentLayer && !targetLayer.isParentBase) {
+      parentLayer =
+        findEnclosingParentLayer(targetLayer.bbox, currentLayers, targetLayer.id) ??
+        currentLayers.find((l) => l.isParentBase && l.id !== targetLayer.id);
+    }
+
+    const transfer = computeEraserTransferMasks({
+      targetBbox: targetLayer.bbox,
+      targetCurrentRgba: rgba,
+      targetErasedMask: targetLayer.erasedMask,
+      targetRestoredMask: targetLayer.restoredMask,
+      strokePoints,
+      eraserSize,
+      parentBbox: parentLayer?.bbox,
+      parentErasedMask: parentLayer?.erasedMask,
+      parentRestoredMask: parentLayer?.restoredMask,
+    });
+
+    if (!transfer.erasedRegion) {
+      return;
+    }
+
+    const nextTargetMasks = {
+      isParentBase: targetLayer.isParentBase,
+      selectionMask: targetLayer.selectionMask,
+      erasedMask: transfer.nextTargetErasedMask,
+      restoredMask: transfer.nextTargetRestoredMask,
+    };
+    const nextTargetPreview = renderLayerTransparentPng(
+      loaded,
+      targetLayer.bbox,
+      targetLayer.cleanup,
+      nextTargetMasks
+    );
+
+    if (parentLayer) {
+      const nextParentBbox = transfer.nextParentBbox ?? parentLayer.bbox;
+      const nextParentMasks = {
+        isParentBase: parentLayer.isParentBase,
+        selectionMask: parentLayer.selectionMask,
+        erasedMask: transfer.nextParentErasedMask,
+        restoredMask: transfer.nextParentRestoredMask,
+      };
+      const nextParentPreview = renderLayerTransparentPng(
+        loaded,
+        nextParentBbox,
+        parentLayer.cleanup,
+        nextParentMasks
+      );
+
+      commitSnapshot((curr) => ({
+        ...curr,
+        layers: curr.layers.map((l) => {
+          if (l.id === targetLayer.id) {
+            return {
+              ...l,
+              parentLayerId: parentLayer!.id,
+              erasedMask: transfer.nextTargetErasedMask,
+              restoredMask: transfer.nextTargetRestoredMask,
+              previewDataUrl: nextTargetPreview,
+            };
+          }
+          if (l.id === parentLayer!.id) {
+            return {
+              ...l,
+              bbox: nextParentBbox,
+              erasedMask: transfer.nextParentErasedMask,
+              restoredMask: transfer.nextParentRestoredMask,
+              previewDataUrl: nextParentPreview,
+            };
+          }
+          return l;
+        }),
+      }));
+      return;
+    }
+
+    if (targetLayer.isParentBase) {
+      commitSnapshot((curr) => ({
+        ...curr,
+        layers: curr.layers.map((l) =>
+          l.id === targetLayer.id
+            ? {
+                ...l,
+                erasedMask: transfer.nextTargetErasedMask,
+                restoredMask: transfer.nextTargetRestoredMask,
+                previewDataUrl: nextTargetPreview,
+              }
+            : l
+        ),
+      }));
+      return;
+    }
+
+    // Create a Parent Base Layer beneath existing layers to hold the exact restored source pixels
+    const parentBaseLayer = buildLayerFromSpec(
+      loaded,
+      {
+        name: 'Parent Base Layer',
+        category: 'object',
+        shape: 'organic',
+        bbox: transfer.nextParentBbox ?? transfer.erasedRegion.bbox,
+        zIndex: 1,
+        preset: 'none',
+        sourceMethod: 'parent-base',
+        isParentBase: true,
+        restoredMask: transfer.nextParentRestoredMask,
+        cleanup: {
+          tolerance: 0,
+          edgeFeather: 0,
+          punchInteriorHoles: false,
+          preserveEnclosedChildren: true,
+          defringe: false,
+          preserveMultiColorObject: true,
+        },
+      },
+      0
+    );
+
+    commitSnapshot((curr) => ({
+      ...curr,
+      layers: [
+        parentBaseLayer,
+        ...curr.layers.map((l) => {
+          const bumpedZ = l.zIndex + 1;
+          if (l.id === targetLayer.id) {
+            return {
+              ...l,
+              zIndex: bumpedZ,
+              parentLayerId: parentBaseLayer.id,
+              erasedMask: transfer.nextTargetErasedMask,
+              restoredMask: transfer.nextTargetRestoredMask,
+              previewDataUrl: nextTargetPreview,
+            };
+          }
+          return { ...l, zIndex: bumpedZ };
+        }),
+      ],
     }));
   };
 
@@ -1053,7 +1544,7 @@ export default function App() {
       const updatedLayers = baseSnap.layers.map((layer) => {
         if (layer.id !== id) return layer;
         const previewDataUrl = loaded
-          ? renderLayerTransparentPng(loaded, bbox, layer.cleanup)
+          ? renderLayerTransparentPng(loaded, bbox, layer.cleanup, getLayerMaskSet(layer))
           : layer.previewDataUrl;
         return { ...layer, bbox, previewDataUrl };
       });
@@ -1065,7 +1556,7 @@ export default function App() {
       if (changed) {
         setHistory((prev) => {
           const restored = { ...prev, present: baseSnap };
-          const pushed = pushHistory(restored, nextSnap);
+          const pushed = pushHistory(restored, nextSnap, { areEqual: areSnapshotsEqual });
           historyRef.current = pushed;
           return pushed;
         });
@@ -1082,7 +1573,7 @@ export default function App() {
         layers: curr.layers.map((layer) => {
           if (layer.id !== id) return layer;
           const previewDataUrl = loaded
-            ? renderLayerTransparentPng(loaded, bbox, layer.cleanup)
+            ? renderLayerTransparentPng(loaded, bbox, layer.cleanup, getLayerMaskSet(layer))
             : layer.previewDataUrl;
           return { ...layer, bbox, previewDataUrl };
         }),
@@ -1096,7 +1587,9 @@ export default function App() {
       const loaded = sourceCanvasRef.current;
       const url =
         layer.previewDataUrl ||
-        (loaded ? renderLayerTransparentPng(loaded, layer.bbox, layer.cleanup) : '');
+        (loaded
+          ? renderLayerTransparentPng(loaded, layer.bbox, layer.cleanup, getLayerMaskSet(layer))
+          : '');
       if (!url) {
         setErrorBanner('Could not generate transparent PNG for this layer.');
         return;
@@ -1120,7 +1613,7 @@ export default function App() {
           if (layer.id !== id) return layer;
           const nextCleanup = { ...layer.cleanup, ...patch };
           const previewDataUrl = loaded
-            ? renderLayerTransparentPng(loaded, layer.bbox, nextCleanup)
+            ? renderLayerTransparentPng(loaded, layer.bbox, nextCleanup, getLayerMaskSet(layer))
             : layer.previewDataUrl;
           return { ...layer, cleanup: nextCleanup, previewDataUrl };
         }),
@@ -1190,7 +1683,12 @@ export default function App() {
         preserveEnclosedChildren: ref.preserveEnclosedChildren,
         defringe: ref.defringe,
       };
-      const previewDataUrl = renderLayerTransparentPng(loaded, layer.bbox, nextCleanup);
+      const previewDataUrl = renderLayerTransparentPng(
+        loaded,
+        layer.bbox,
+        nextCleanup,
+        getLayerMaskSet(layer)
+      );
 
       commitSnapshot((curr) => ({
         ...curr,
@@ -1388,27 +1886,27 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-zinc-100 dark:bg-[#090A0D] text-zinc-900 dark:text-zinc-100 overflow-hidden">
       {/* Minimalist 3-Zone Studio Top Bar */}
-      <header className="h-12 px-3 sm:px-4 md:px-6 border-b border-white/[0.06] bg-[#0B0C10] flex items-center justify-between gap-2 sm:gap-4 md:gap-8 shrink-0">
+      <header className="h-12 px-2.5 sm:px-4 md:px-6 border-b border-zinc-200 dark:border-white/[0.06] bg-white dark:bg-[#0B0C10] flex items-center justify-between gap-2 sm:gap-4 md:gap-8 shrink-0">
         <a
           href="/"
-          className="font-display text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          className="font-display text-sm sm:text-base font-bold tracking-tight text-zinc-900 dark:text-white whitespace-nowrap shrink-0"
         >
           LayerMotion
         </a>
 
-        <nav className="flex items-center gap-3 sm:gap-6 md:gap-8 text-[11px] sm:text-xs md:text-[13px] font-medium min-w-0">
+        <nav className="flex items-center gap-2.5 sm:gap-6 md:gap-8 text-[11px] sm:text-xs md:text-[13px] font-medium min-w-0">
           <button
             type="button"
             onClick={() => setWorkspaceMode('canvas')}
             className={`flex items-center gap-1.5 py-1.5 border-b-[1.5px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'canvas'
-                ? 'border-orange-500 text-white'
-                : 'border-transparent text-zinc-400 hover:text-zinc-100'
+                ? 'border-orange-500 text-zinc-950 dark:text-white font-semibold'
+                : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
             }`}
           >
-            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <Layers className="hidden sm:block w-3.5 h-3.5 shrink-0" />
             <span>Scan</span>
             <span className="hidden sm:inline">&amp; Crop</span>
           </button>
@@ -1417,34 +1915,53 @@ export default function App() {
             onClick={() => setWorkspaceMode('remotion')}
             className={`flex items-center gap-1.5 py-1.5 border-b-[1.5px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'remotion'
-                ? 'border-orange-500 text-white'
-                : 'border-transparent text-zinc-400 hover:text-zinc-100'
+                ? 'border-orange-500 text-zinc-950 dark:text-white font-semibold'
+                : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
             }`}
           >
-            <Play className="w-3.5 h-3.5 shrink-0" />
-            <span>Remotion</span>
-            <span className="hidden sm:inline">Stage</span>
+            <Play className="hidden sm:block w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">Remotion</span>
+            <span>Stage</span>
           </button>
           <button
             type="button"
             onClick={() => setWorkspaceMode('code')}
             className={`flex items-center gap-1.5 py-1.5 border-b-[1.5px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'code'
-                ? 'border-orange-500 text-white'
-                : 'border-transparent text-zinc-400 hover:text-zinc-100'
+                ? 'border-orange-500 text-zinc-950 dark:text-white font-semibold'
+                : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
             }`}
           >
-            <Code2 className="w-3.5 h-3.5 shrink-0" />
+            <Code2 className="hidden sm:block w-3.5 h-3.5 shrink-0" />
             <span className="sm:hidden">Code</span>
             <span className="hidden sm:inline">Image → Code</span>
           </button>
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            aria-label={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+            title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+            className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-white/[0.08] bg-zinc-50 hover:bg-zinc-100 dark:bg-[#151820] dark:hover:bg-[#1E222D] text-zinc-700 dark:text-zinc-200 font-medium text-[11px] sm:text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {theme === 'dark' ? (
+              <>
+                <Sun className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="hidden sm:inline">Light</span>
+              </>
+            ) : (
+              <>
+                <Moon className="w-3.5 h-3.5 text-zinc-700 shrink-0" />
+                <span className="hidden sm:inline">Dark</span>
+              </>
+            )}
+          </button>
           <button
             type="button"
             onClick={() => setExportModalOpen(true)}
-            className="flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-[11px] sm:text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950 font-semibold text-[11px] sm:text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 shrink-0" />
             <span>Export</span>
@@ -1455,16 +1972,16 @@ export default function App() {
 
       {/* Non-blocking Error & Info Banners */}
       {errorBanner && (
-        <div className="px-4 py-2 bg-rose-950/50 border-b border-rose-500/25 flex items-center justify-between gap-4 text-xs text-rose-200 shrink-0">
+        <div className="px-4 py-2 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-500/25 flex items-center justify-between gap-4 text-xs text-rose-800 dark:text-rose-200 shrink-0">
           <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
             <span>{errorBanner}</span>
           </div>
           <button
             type="button"
             onClick={() => setErrorBanner(null)}
             aria-label="Dismiss alert"
-            className="p-1 text-rose-300 hover:text-white cursor-pointer"
+            className="p-1 text-rose-600 hover:text-rose-900 dark:text-rose-300 dark:hover:text-white cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -1474,17 +1991,17 @@ export default function App() {
       {infoBanner && !errorBanner && (
         <div
           role="status"
-          className="px-4 py-2 bg-[#111318] border-b border-white/[0.06] flex items-center justify-between gap-4 text-xs text-zinc-300 shrink-0"
+          className="px-4 py-2 bg-zinc-50 dark:bg-[#111318] border-b border-zinc-200 dark:border-white/[0.06] flex items-center justify-between gap-4 text-xs text-zinc-700 dark:text-zinc-300 shrink-0"
         >
           <div className="flex items-center gap-2">
-            <Info className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            <Info className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />
             <span>{infoBanner}</span>
           </div>
           <button
             type="button"
             onClick={() => setInfoBanner(null)}
             aria-label="Dismiss notice"
-            className="p-1 text-zinc-400 hover:text-white cursor-pointer"
+            className="p-1 text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -1500,7 +2017,7 @@ export default function App() {
               setLeftSidebarOpen(false);
               setRightSidebarOpen(false);
             }}
-            className="fixed inset-0 z-50 bg-black/60 lg:hidden"
+            className="fixed inset-0 z-50 bg-black/45 dark:bg-black/60 lg:hidden"
           />
         )}
 
@@ -1510,8 +2027,9 @@ export default function App() {
           aiEnabled={aiEnabled}
           onToggleAi={handleToggleAi}
           onStopAi={handleStopAi}
-          activeSampleId={activeSampleId}
-          onSelectSample={handleSelectSample}
+          sourceAsset={sourceAsset}
+          isCustomSource={activeSampleId !== 'google-stitch-thumbnail'}
+          onResetDefaultSource={handleResetDefaultSource}
           onUploadFile={handleUploadFile}
           scanFilter={scanFilter}
           onScanFilterChange={setScanFilter}
@@ -1542,11 +2060,14 @@ export default function App() {
             }));
           }}
           onClearAllLayers={() => {
-            if (layersRef.current.length === 0) return;
+            if (layersRef.current.length === 0 && !historyRef.current.present.activeSelectionMask) {
+              return;
+            }
             commitSnapshot((curr) => ({
               ...curr,
               layers: [],
               selectedLayerId: null,
+              activeSelectionMask: null,
             }));
             setRefinementNote(null);
             setInfoBanner(null);
@@ -1575,6 +2096,11 @@ export default function App() {
             onSmartSelectClick={(x, y) => void handleSmartSelectClick(x, y)}
             onManualBoxCreate={handleManualBoxCreate}
             onUpdateLayerBox={handleUpdateLayerBox}
+            activeSelectionMask={activeSelectionMask}
+            onSmartBrushCommit={handleSmartBrushCommit}
+            onExtractSmartBrushSelection={handleExtractSmartBrushSelection}
+            onClearSmartBrushSelection={handleClearSmartBrushSelection}
+            onLayerEraseCommit={handleLayerEraseCommit}
             isProcessing={isProcessing}
             processingLabel={processingLabel}
             onStopAi={handleStopAi}

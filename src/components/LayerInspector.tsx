@@ -88,25 +88,25 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
     return (
       <aside
         aria-label="Layer inspector sidebar"
-        className="fixed inset-y-0 right-0 z-[60] lg:static lg:z-auto w-[296px] max-w-[85vw] border-l border-white/[0.06] bg-[#0E1014] flex flex-col shrink-0 shadow-2xl lg:shadow-none"
+        className="fixed inset-y-0 right-0 z-[60] lg:static lg:z-auto w-[296px] max-w-[85vw] border-l border-zinc-200 dark:border-white/[0.06] bg-white dark:bg-[#0E1014] flex flex-col shrink-0 shadow-2xl lg:shadow-none"
       >
-        <div className="h-11 px-4 border-b border-white/[0.06] flex items-center justify-between">
-          <span className="text-xs font-semibold text-zinc-200">
+        <div className="h-11 px-4 border-b border-zinc-200 dark:border-white/[0.06] flex items-center justify-between">
+          <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-200">
             Inspector
           </span>
           <button
             type="button"
             onClick={onClose}
             aria-label="Collapse inspector sidebar"
-            className="p-1.5 text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] rounded-md transition-colors cursor-pointer"
+            className="p-1.5 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.06] rounded-md transition-colors cursor-pointer"
           >
             <PanelRightClose className="w-3.5 h-3.5 hidden lg:block" />
             <X className="w-4 h-4 lg:hidden" />
           </button>
         </div>
         <div className="flex-1 p-6 flex flex-col items-center justify-center text-center">
-          <Wand2 className="w-5 h-5 text-zinc-600 mb-3" />
-          <h3 className="text-sm font-semibold text-zinc-200 mb-1">
+          <Wand2 className="w-5 h-5 text-zinc-400 dark:text-zinc-600 mb-3" />
+          <h3 className="text-sm font-semibold text-zinc-800 dark:text-zinc-200 mb-1">
             No Layer Selected
           </h3>
           <p className="text-xs text-zinc-500 leading-relaxed">
@@ -120,17 +120,17 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
   return (
     <aside
       aria-label="Layer inspector sidebar"
-      className="fixed inset-y-0 right-0 z-[60] lg:static lg:z-auto w-[296px] max-w-[85vw] border-l border-white/[0.06] bg-[#0E1014] flex flex-col shrink-0 overflow-y-auto shadow-2xl lg:shadow-none"
+      className="fixed inset-y-0 right-0 z-[60] lg:static lg:z-auto w-[296px] max-w-[85vw] border-l border-zinc-200 dark:border-white/[0.06] bg-white dark:bg-[#0E1014] flex flex-col shrink-0 overflow-y-auto shadow-2xl lg:shadow-none"
     >
-      <div className="h-11 px-4 border-b border-white/[0.06] flex items-center justify-between shrink-0">
-        <span className="text-xs font-semibold text-zinc-200">
+      <div className="h-11 px-4 border-b border-zinc-200 dark:border-white/[0.06] flex items-center justify-between shrink-0">
+        <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-200">
           Inspector
         </span>
         <button
           type="button"
           onClick={onClose}
           aria-label="Collapse inspector sidebar"
-          className="p-1.5 text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] rounded-md transition-colors cursor-pointer"
+          className="p-1.5 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.06] rounded-md transition-colors cursor-pointer"
         >
           <PanelRightClose className="w-3.5 h-3.5 hidden lg:block" />
           <X className="w-4 h-4 lg:hidden" />
@@ -138,17 +138,19 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
       </div>
 
       {/* Transparent Cutout Preview */}
-      <div className="p-4 border-b border-white/[0.06] space-y-3">
+      <div className="p-4 border-b border-zinc-200 dark:border-white/[0.06] space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-medium text-zinc-400">
+          <h2 className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
             Cutout Preview
           </h2>
-          <div className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-md">
+          <div className="flex items-center gap-0.5 p-0.5 bg-zinc-100 dark:bg-[#151820] rounded-md">
             <button
               type="button"
               onClick={() => setCheckerMode('dark')}
               className={`px-2 py-0.5 rounded text-[11px] transition-colors cursor-pointer ${
-                checkerMode === 'dark' ? 'bg-[#252A36] text-white' : 'text-zinc-400 hover:text-zinc-200'
+                checkerMode === 'dark'
+                  ? 'bg-white dark:bg-[#252A36] text-zinc-900 dark:text-white shadow-xs dark:shadow-none'
+                  : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
               }`}
             >
               Dark
@@ -157,7 +159,9 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               type="button"
               onClick={() => setCheckerMode('light')}
               className={`px-2 py-0.5 rounded text-[11px] transition-colors cursor-pointer ${
-                checkerMode === 'light' ? 'bg-[#252A36] text-white' : 'text-zinc-400 hover:text-zinc-200'
+                checkerMode === 'light'
+                  ? 'bg-white dark:bg-[#252A36] text-zinc-900 dark:text-white shadow-xs dark:shadow-none'
+                  : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
               }`}
             >
               Light
@@ -167,7 +171,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
 
         <div
           data-testid="layer-transparent-preview"
-          className={`h-28 rounded-lg border border-white/[0.06] flex items-center justify-center p-2.5 overflow-hidden ${
+          className={`h-28 rounded-lg border border-zinc-200 dark:border-white/[0.06] flex items-center justify-center p-2.5 overflow-hidden ${
             checkerMode === 'dark' ? 'checkerboard-bg' : 'checkerboard-light'
           }`}
         >
@@ -191,7 +195,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             type="text"
             value={layer.name}
             onChange={(e) => onUpdateLayerMeta(layer.id, { name: e.target.value })}
-            className="w-full px-2.5 py-1.5 rounded-lg bg-[#151820] border border-white/[0.07] focus:border-orange-500 focus:outline-none text-xs font-medium text-zinc-100"
+            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] focus:border-orange-500 focus:outline-none text-xs font-medium text-zinc-900 dark:text-zinc-100"
           />
           <div className="text-[11px] text-zinc-500 font-mono">
             {Math.round(layer.bbox.width)} × {Math.round(layer.bbox.height)} px · z:{layer.zIndex} · {layer.shape}
@@ -201,23 +205,23 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
         <button
           type="button"
           onClick={() => onDownloadLayerPng(layer)}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#151820] hover:bg-[#1D212C] text-zinc-100 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-zinc-100 hover:bg-zinc-200/80 dark:bg-[#151820] dark:hover:bg-[#1D212C] text-zinc-900 dark:text-zinc-100 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
         >
-          <Download className="w-3.5 h-3.5 text-orange-400" />
+          <Download className="w-3.5 h-3.5 text-orange-500 dark:text-orange-400" />
           Download Transparent PNG
         </button>
       </div>
 
       {/* Inspector Tab Switcher */}
       <div className="px-4 pt-3 pb-1 shrink-0">
-        <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#151820] rounded-lg">
+        <div className="grid grid-cols-2 gap-1 p-0.5 bg-zinc-100 dark:bg-[#151820] rounded-lg">
           <button
             type="button"
             onClick={() => setActiveTab('cleanup')}
             className={`py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
               activeTab === 'cleanup'
-                ? 'bg-[#252A36] text-white'
-                : 'text-zinc-400 hover:text-zinc-200'
+                ? 'bg-white dark:bg-[#252A36] text-zinc-900 dark:text-white shadow-xs dark:shadow-none'
+                : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
             }`}
           >
             Edge Cleanup
@@ -227,8 +231,8 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             onClick={() => setActiveTab('motion')}
             className={`py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
               activeTab === 'motion'
-                ? 'bg-[#252A36] text-white'
-                : 'text-zinc-400 hover:text-zinc-200'
+                ? 'bg-white dark:bg-[#252A36] text-zinc-900 dark:text-white shadow-xs dark:shadow-none'
+                : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
             }`}
           >
             Animation
@@ -239,14 +243,14 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
       {activeTab === 'cleanup' ? (
         <div className="p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-medium text-zinc-400">
+            <h3 className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
               Background &amp; Alpha
             </h3>
             {isRefining ? (
               <button
                 type="button"
                 onClick={onStopAi}
-                className="flex items-center gap-1 text-xs font-medium text-rose-400 hover:text-rose-300 whitespace-nowrap cursor-pointer"
+                className="flex items-center gap-1 text-xs font-medium text-rose-600 dark:text-rose-400 hover:text-rose-500 dark:hover:text-rose-300 whitespace-nowrap cursor-pointer"
               >
                 <SquareX className="w-3.5 h-3.5" />
                 Stop AI
@@ -256,7 +260,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                 type="button"
                 disabled={!aiEnabled}
                 onClick={() => onAiRefineLayer(layer.id)}
-                className="flex items-center gap-1 text-xs font-medium text-orange-400 hover:text-orange-300 disabled:text-zinc-600 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+                className="flex items-center gap-1 text-xs font-medium text-orange-600 dark:text-orange-400 hover:text-orange-500 dark:hover:text-orange-300 disabled:text-zinc-400 dark:disabled:text-zinc-600 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 {aiEnabled ? 'AI Refine' : 'AI Off'}
@@ -265,17 +269,17 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
           </div>
 
           {refinementNote && (
-            <p className="text-xs text-zinc-300 bg-white/[0.04] border border-white/[0.08] rounded-lg px-2.5 py-2 leading-relaxed">
+            <p className="text-xs text-zinc-700 dark:text-zinc-300 bg-zinc-50 dark:bg-white/[0.04] border border-zinc-200 dark:border-white/[0.08] rounded-lg px-2.5 py-2 leading-relaxed">
               {refinementNote}
             </p>
           )}
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
-              <label htmlFor="tolerance-slider" className="text-zinc-300">
+              <label htmlFor="tolerance-slider" className="text-zinc-700 dark:text-zinc-300">
                 Color Tolerance
               </label>
-              <span className="font-mono text-zinc-400">{layer.cleanup.tolerance}</span>
+              <span className="font-mono text-zinc-500 dark:text-zinc-400">{layer.cleanup.tolerance}</span>
             </div>
             <input
               id="tolerance-slider"
@@ -292,10 +296,10 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
-              <label htmlFor="feather-slider" className="text-zinc-300">
+              <label htmlFor="feather-slider" className="text-zinc-700 dark:text-zinc-300">
                 Edge Feather
               </label>
-              <span className="font-mono text-zinc-400">{layer.cleanup.edgeFeather} px</span>
+              <span className="font-mono text-zinc-500 dark:text-zinc-400">{layer.cleanup.edgeFeather} px</span>
             </div>
             <input
               id="feather-slider"
@@ -311,8 +315,8 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             />
           </div>
 
-          <div className="space-y-2.5 pt-1 border-t border-white/[0.05]">
-            <label className="flex items-center justify-between gap-2 text-xs text-zinc-300 cursor-pointer pt-1">
+          <div className="space-y-2.5 pt-1 border-t border-zinc-200/80 dark:border-white/[0.05]">
+            <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer pt-1">
               <span>Punch Interior Holes</span>
               <input
                 type="checkbox"
@@ -323,7 +327,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                 className="accent-orange-500 rounded cursor-pointer"
               />
             </label>
-            <label className="flex items-center justify-between gap-2 text-xs text-zinc-300 cursor-pointer">
+            <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
               <span>Preserve Enclosed Icons/Text</span>
               <input
                 type="checkbox"
@@ -336,7 +340,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                 className="accent-orange-500 rounded cursor-pointer"
               />
             </label>
-            <label className="flex items-center justify-between gap-2 text-xs text-zinc-300 cursor-pointer">
+            <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
               <span>De-fringe Edge Halo</span>
               <input
                 type="checkbox"
@@ -347,7 +351,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                 className="accent-orange-500 rounded cursor-pointer"
               />
             </label>
-            <label className="flex items-center justify-between gap-2 text-xs text-zinc-300 cursor-pointer">
+            <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
               <span>Strip Local Card Backdrop</span>
               <input
                 type="checkbox"
@@ -363,7 +367,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
       ) : (
         <div className="p-4 space-y-3.5">
           <div className="space-y-1">
-            <label htmlFor="motion-preset-select" className="text-xs text-zinc-400">
+            <label htmlFor="motion-preset-select" className="text-xs text-zinc-500 dark:text-zinc-400">
               Entrance Preset
             </label>
             <select
@@ -374,7 +378,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                   preset: e.target.value as MotionPreset,
                 })
               }
-              className="w-full px-2.5 py-1.5 rounded-lg bg-[#151820] border border-white/[0.07] text-xs text-zinc-100 focus:border-orange-500 focus:outline-none cursor-pointer"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] text-xs text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none cursor-pointer"
             >
               {MOTION_PRESETS.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -386,7 +390,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
 
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1">
-              <label htmlFor="loop-effect-select" className="text-xs text-zinc-400">
+              <label htmlFor="loop-effect-select" className="text-xs text-zinc-500 dark:text-zinc-400">
                 Loop Effect
               </label>
               <select
@@ -397,7 +401,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                     loopEffect: e.target.value as LoopEffect,
                   })
                 }
-                className="w-full px-2 py-1.5 rounded-lg bg-[#151820] border border-white/[0.07] text-xs text-zinc-100 focus:border-orange-500 focus:outline-none cursor-pointer"
+                className="w-full px-2 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] text-xs text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none cursor-pointer"
               >
                 {LOOP_EFFECTS.map((l) => (
                   <option key={l.id} value={l.id}>
@@ -407,7 +411,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               </select>
             </div>
             <div className="space-y-1">
-              <label htmlFor="exit-effect-select" className="text-xs text-zinc-400">
+              <label htmlFor="exit-effect-select" className="text-xs text-zinc-500 dark:text-zinc-400">
                 Exit Outro
               </label>
               <select
@@ -418,7 +422,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                     exitEffect: e.target.value as ExitEffect,
                   })
                 }
-                className="w-full px-2 py-1.5 rounded-lg bg-[#151820] border border-white/[0.07] text-xs text-zinc-100 focus:border-orange-500 focus:outline-none cursor-pointer"
+                className="w-full px-2 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] text-xs text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none cursor-pointer"
               >
                 {EXIT_EFFECTS.map((x) => (
                   <option key={x.id} value={x.id}>
@@ -431,7 +435,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
 
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1">
-              <label htmlFor="motion-start-frame" className="text-xs text-zinc-400">
+              <label htmlFor="motion-start-frame" className="text-xs text-zinc-500 dark:text-zinc-400">
                 Start Frame
               </label>
               <input
@@ -445,11 +449,11 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                     startFrame: Math.max(0, Number(e.target.value)),
                   })
                 }
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#151820] border border-white/[0.07] text-xs font-mono text-zinc-100 focus:border-orange-500 focus:outline-none"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none"
               />
             </div>
             <div className="space-y-1">
-              <label htmlFor="motion-damping" className="text-xs text-zinc-400">
+              <label htmlFor="motion-damping" className="text-xs text-zinc-500 dark:text-zinc-400">
                 Damping
               </label>
               <input
@@ -463,14 +467,14 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                     damping: Math.max(5, Number(e.target.value)),
                   })
                 }
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#151820] border border-white/[0.07] text-xs font-mono text-zinc-100 focus:border-orange-500 focus:outline-none"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none"
               />
             </div>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1">
-              <label htmlFor="motion-stiffness" className="text-xs text-zinc-400">
+              <label htmlFor="motion-stiffness" className="text-xs text-zinc-500 dark:text-zinc-400">
                 Stiffness
               </label>
               <input
@@ -485,11 +489,11 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                     stiffness: Math.max(40, Number(e.target.value)),
                   })
                 }
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#151820] border border-white/[0.07] text-xs font-mono text-zinc-100 focus:border-orange-500 focus:outline-none"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none"
               />
             </div>
             <div className="space-y-1">
-              <label htmlFor="motion-distance" className="text-xs text-zinc-400">
+              <label htmlFor="motion-distance" className="text-xs text-zinc-500 dark:text-zinc-400">
                 Travel (px)
               </label>
               <input
@@ -504,7 +508,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                     distancePx: Math.max(10, Number(e.target.value)),
                   })
                 }
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#151820] border border-white/[0.07] text-xs font-mono text-zinc-100 focus:border-orange-500 focus:outline-none"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none"
               />
             </div>
           </div>
@@ -512,10 +516,10 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
           {layer.motion.loopEffect && layer.motion.loopEffect !== 'none' && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
-                <label htmlFor="loop-intensity-slider" className="text-zinc-300">
+                <label htmlFor="loop-intensity-slider" className="text-zinc-700 dark:text-zinc-300">
                   Loop Intensity
                 </label>
-                <span className="font-mono text-zinc-400">
+                <span className="font-mono text-zinc-500 dark:text-zinc-400">
                   {(layer.motion.loopIntensity ?? 1).toFixed(1)}×
                 </span>
               </div>

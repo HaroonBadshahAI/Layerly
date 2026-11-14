@@ -126,13 +126,13 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
 
   if (!sourceAsset) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-8 bg-[#090A0D] text-center">
-        <div className="max-w-md border border-white/[0.08] bg-[#101217] rounded-xl p-8">
-          <Code2 className="w-8 h-8 text-orange-400 mx-auto mb-3" />
-          <h2 className="text-base font-semibold text-zinc-100 mb-2">
+      <div className="flex-1 flex flex-col items-center justify-center p-8 bg-zinc-50 dark:bg-[#090A0D] text-center">
+        <div className="max-w-md border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#101217] rounded-xl p-8">
+          <Code2 className="w-8 h-8 text-orange-500 dark:text-orange-400 mx-auto mb-3" />
+          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100 mb-2">
             Upload an image to convert to code
           </h2>
-          <p className="text-xs text-zinc-400 mb-6 leading-relaxed">
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mb-6 leading-relaxed">
             Automatically traces shapes, cards, colors, and objects into live React, Tailwind, and Remotion TSX code.
           </p>
           <button
@@ -148,9 +148,9 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
   }
 
   return (
-    <div className="flex-1 flex flex-col min-w-0 bg-[#090A0D] overflow-hidden">
+    <div className="flex-1 flex flex-col min-w-0 bg-zinc-50 dark:bg-[#090A0D] overflow-hidden">
       {/* Minimalist Code Toolbar */}
-      <div className="h-11 px-3 border-b border-white/[0.06] bg-[#0E1014] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+      <div className="h-11 px-3 border-b border-zinc-200 dark:border-white/[0.06] bg-white dark:bg-[#0E1014] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
@@ -159,21 +159,24 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
             aria-label={leftOpen ? 'Hide layers sidebar' : 'Show layers sidebar'}
             className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
               leftOpen
-                ? 'bg-white/[0.08] text-zinc-100'
-                : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
+                ? 'bg-zinc-200/80 text-zinc-900 dark:bg-white/[0.08] dark:text-zinc-100'
+                : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-white/[0.05]'
             }`}
           >
             <PanelLeft className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">Layers</span>
           </button>
 
-          <div className="h-4 w-px bg-white/[0.08] mx-0.5 shrink-0" aria-hidden="true" />
+          <div
+            className="h-4 w-px bg-zinc-200 dark:bg-white/[0.08] mx-0.5 shrink-0"
+            aria-hidden="true"
+          />
 
           {/* Motion Style Selector */}
           <div
             role="group"
             aria-label="Code motion style"
-            className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-lg"
+            className="flex items-center gap-0.5 p-0.5 bg-zinc-100 dark:bg-[#151820] rounded-lg"
           >
             {THEMES.map((t) => (
               <button
@@ -183,7 +186,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
                 className={`px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                   theme === t.id
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
-                    : 'text-zinc-400 hover:text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
                 }`}
               >
                 {t.label}
@@ -191,14 +194,14 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-lg">
+          <div className="flex items-center gap-0.5 p-0.5 bg-zinc-100 dark:bg-[#151820] rounded-lg">
             <button
               type="button"
               onClick={() => onFormatChange('remotion-tsx')}
               className={`px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                 outputFormat === 'remotion-tsx'
-                  ? 'bg-[#252A36] text-white'
-                  : 'text-zinc-400 hover:text-zinc-200'
+                  ? 'bg-white text-zinc-900 shadow-xs dark:shadow-none dark:bg-[#252A36] dark:text-white'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
               }`}
             >
               Remotion TSX
@@ -208,8 +211,8 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
               onClick={() => onFormatChange('react-tailwind')}
               className={`px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                 outputFormat === 'react-tailwind'
-                  ? 'bg-[#252A36] text-white'
-                  : 'text-zinc-400 hover:text-zinc-200'
+                  ? 'bg-white text-zinc-900 shadow-xs dark:shadow-none dark:bg-[#252A36] dark:text-white'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
               }`}
             >
               React + Tailwind
@@ -218,7 +221,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 ml-auto shrink-0">
-          <div className="hidden sm:flex items-center gap-0.5 p-0.5 bg-[#151820] rounded-lg">
+          <div className="hidden sm:flex items-center gap-0.5 p-0.5 bg-zinc-100 dark:bg-[#151820] rounded-lg">
             {(['split', 'preview', 'code'] as const).map((mode) => (
               <button
                 key={mode}
@@ -226,8 +229,8 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
                 onClick={() => setPaneMode(mode)}
                 className={`px-2 py-1 rounded-md text-xs font-medium capitalize whitespace-nowrap shrink-0 cursor-pointer ${
                   paneMode === mode
-                    ? 'bg-[#252A36] text-white'
-                    : 'text-zinc-400 hover:text-zinc-200'
+                    ? 'bg-white text-zinc-900 shadow-xs dark:shadow-none dark:bg-[#252A36] dark:text-white'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
                 }`}
               >
                 {mode === 'preview' ? 'Live View' : mode}
@@ -249,7 +252,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
               type="button"
               disabled={!aiEnabled}
               onClick={onGenerateAiCode}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#151820] hover:bg-[#1E222D] disabled:opacity-45 text-orange-400 disabled:text-zinc-500 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-[#151820] dark:hover:bg-[#1E222D] disabled:opacity-45 text-orange-600 dark:text-orange-400 disabled:text-zinc-400 dark:disabled:text-zinc-500 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>{aiEnabled ? 'AI Semantic Code' : 'AI Off'}</span>
@@ -259,11 +262,11 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#151820] hover:bg-[#1E222D] text-zinc-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-700 dark:bg-[#151820] dark:hover:bg-[#1E222D] dark:text-zinc-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
           >
             {copied ? (
               <>
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                <Check className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
                 Copied
               </>
             ) : (
@@ -277,7 +280,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
           <button
             type="button"
             onClick={handleDownloadTsx}
-            className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950 font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>.tsx</span>
@@ -286,15 +289,15 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
       </div>
 
       {/* Main Real-Image vs Live-Code Split Area */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-white/[0.07] overflow-hidden">
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-zinc-200 dark:divide-white/[0.07] overflow-hidden">
         {/* Left Pane: Real Uploaded Image + Live Vector Render Comparison */}
         {paneMode !== 'code' && (
-          <div className="flex flex-col min-h-0 bg-[#08090C] overflow-y-auto p-4 gap-4">
+          <div className="flex flex-col min-h-0 bg-zinc-50 dark:bg-[#08090C] overflow-y-auto p-4 gap-4">
             {/* Real Source Image View */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
-                <div className="flex items-center gap-2 font-medium text-zinc-200">
-                  <ImageIcon className="w-3.5 h-3.5 text-orange-400" />
+                <div className="flex items-center gap-2 font-medium text-zinc-800 dark:text-zinc-200">
+                  <ImageIcon className="w-3.5 h-3.5 text-orange-500 dark:text-orange-400" />
                   <span>Real Image View</span>
                   <span className="font-mono text-[11px] text-zinc-500">
                     {sourceAsset.width}×{sourceAsset.height}
@@ -305,8 +308,8 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
                   onClick={() => setShowOverlayBoxes((v) => !v)}
                   className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] cursor-pointer ${
                     showOverlayBoxes
-                      ? 'border-orange-500/40 bg-orange-500/10 text-orange-300'
-                      : 'border-white/[0.08] text-zinc-400'
+                      ? 'border-orange-500/40 bg-orange-500/10 text-orange-600 dark:text-orange-300'
+                      : 'border-zinc-300 dark:border-white/[0.08] text-zinc-500 dark:text-zinc-400'
                   }`}
                 >
                   <Eye className="w-3 h-3" />
@@ -314,7 +317,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
                 </button>
               </div>
 
-              <div className="rounded-lg border border-white/[0.08] bg-[#0D0F14] p-3 flex items-center justify-center">
+              <div className="rounded-lg border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#0D0F14] p-3 flex items-center justify-center">
                 <div
                   className="relative w-full max-w-[540px] overflow-hidden rounded"
                   style={{ aspectRatio: `${sourceAsset.width} / ${sourceAsset.height}` }}
@@ -356,8 +359,8 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
             {/* Live Rendered Code Preview */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
-                <div className="flex items-center gap-2 font-medium text-zinc-200">
-                  <Code2 className="w-3.5 h-3.5 text-emerald-400" />
+                <div className="flex items-center gap-2 font-medium text-zinc-800 dark:text-zinc-200">
+                  <Code2 className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
                   <span>Live Rendered Code View</span>
                   <span className="font-mono text-[11px] text-zinc-500">
                     {codeSpec?.elements.length ?? 0} vector/JSX nodes
@@ -367,16 +370,16 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => setIsAnimatingPreview((v) => !v)}
-                    className="flex items-center gap-1 px-2 py-0.5 rounded border border-white/[0.08] bg-[#0B0D11] hover:border-white/[0.16] text-[11px] text-zinc-200 cursor-pointer"
+                    className="flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-200 dark:border-white/[0.08] bg-white hover:border-zinc-300 dark:bg-[#0B0D11] dark:hover:border-white/[0.16] text-[11px] text-zinc-700 dark:text-zinc-200 cursor-pointer"
                   >
                     {isAnimatingPreview ? (
                       <>
-                        <Square className="w-2.5 h-2.5 text-orange-400" />
+                        <Square className="w-2.5 h-2.5 text-orange-500 dark:text-orange-400" />
                         Static
                       </>
                     ) : (
                       <>
-                        <Play className="w-2.5 h-2.5 text-emerald-400" />
+                        <Play className="w-2.5 h-2.5 text-emerald-500 dark:text-emerald-400" />
                         Animate
                       </>
                     )}
@@ -388,7 +391,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
                       setTimeout(() => setIsAnimatingPreview(true), 20);
                     }}
                     aria-label="Replay live code animation"
-                    className="p-1 rounded border border-white/[0.08] bg-[#0B0D11] text-zinc-300 hover:text-white cursor-pointer"
+                    className="p-1 rounded border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#0B0D11] text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3" />
                   </button>
@@ -397,11 +400,11 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
 
               <div
                 data-testid="live-code-render"
-                className="rounded-lg border border-white/[0.08] bg-[#0D0F14] p-3 flex items-center justify-center"
+                className="rounded-lg border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#0D0F14] p-3 flex items-center justify-center"
               >
                 {codeSpec && codeSpec.elements.length > 0 ? (
                   <div
-                    className="relative w-full max-w-[540px] overflow-hidden rounded border border-white/[0.06]"
+                    className="relative w-full max-w-[540px] overflow-hidden rounded border border-zinc-200 dark:border-white/[0.06]"
                     style={{
                       aspectRatio: `${codeSpec.width} / ${codeSpec.height}`,
                       backgroundColor: codeSpec.backgroundColor,
@@ -512,10 +515,10 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
 
         {/* Right Pane: Real Generated React / Remotion + SVG Code */}
         {paneMode !== 'preview' && (
-          <div className="flex flex-col min-h-0 bg-[#0B0C10] overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-white/[0.07] bg-[#0E1015] flex items-center justify-between gap-2 text-xs shrink-0">
+          <div className="flex flex-col min-h-0 bg-white dark:bg-[#0B0C10] overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-zinc-200 dark:border-white/[0.07] bg-zinc-50 dark:bg-[#0E1015] flex items-center justify-between gap-2 text-xs shrink-0">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="font-mono text-zinc-200 truncate">
+                <span className="font-mono text-zinc-800 dark:text-zinc-200 truncate">
                   {outputFormat === 'react-tailwind'
                     ? 'ConvertedGraphicView.tsx'
                     : 'ConvertedImageScene.tsx'}
@@ -528,7 +531,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={onClearAiCode}
-                  className="text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer whitespace-nowrap"
+                  className="text-[11px] text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200 cursor-pointer whitespace-nowrap"
                 >
                   Reset to Vector TSX
                 </button>
@@ -538,7 +541,7 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
             <div className="flex-1 min-h-0 overflow-auto p-4">
               <pre
                 data-testid="generated-tsx-code"
-                className="text-xs font-mono text-zinc-200 leading-relaxed whitespace-pre"
+                className="text-xs font-mono text-zinc-800 dark:text-zinc-200 leading-relaxed whitespace-pre"
               >
                 <code>{displayCode}</code>
               </pre>
