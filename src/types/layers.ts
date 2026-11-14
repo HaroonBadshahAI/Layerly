@@ -1,0 +1,114 @@
+export type LayerCategory = 'ui-element' | 'shape' | 'object';
+
+export type ShapeGeometry =
+  | 'rectangle'
+  | 'square'
+  | 'circle'
+  | 'pill'
+  | 'icon'
+  | 'text'
+  | 'organic';
+
+export type MotionPreset =
+  | 'pop-spring'
+  | 'slide-up'
+  | 'slide-down'
+  | 'slide-left'
+  | 'slide-right'
+  | 'fly-diagonal'
+  | 'scale-fade'
+  | 'rotate-in'
+  | 'flip-x'
+  | 'blur-reveal'
+  | 'float-idle'
+  | 'none';
+
+export type LoopEffect = 'none' | 'float' | 'pulse' | 'sway' | 'spin-slow';
+
+export type ExitEffect = 'none' | 'fade-out' | 'slide-down' | 'scale-out';
+
+export type ScanFilterMode = 'all' | 'ui-element' | 'shape' | 'object';
+
+export interface NormalizedBox {
+  /** 0..1000 normalized coordinates */
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+}
+
+export interface PixelBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CleanupOptions {
+  /** Color distance threshold for background removal (0-120) */
+  tolerance: number;
+  /** Soft edge anti-aliasing feather radius (0-3 px) */
+  edgeFeather: number;
+  /** Remove enclosed background holes (e.g. inside rings, letters, gaps) */
+  punchInteriorHoles: boolean;
+  /** Keep enclosed contrasting child elements (e.g. text/icons inside a button) */
+  preserveEnclosedChildren: boolean;
+  /** Remove background color fringe from semi-transparent edges */
+  defringe: boolean;
+  /** Optional seed point in local crop coordinates for Smart Selection isolation */
+  seedPoint?: { x: number; y: number };
+  /** Optional explicit background RGB color if known */
+  bgColor?: [number, number, number];
+  /** Estimate background color from the crop's own perimeter instead of the full canvas backdrop */
+  useLocalCropBg?: boolean;
+}
+
+export interface MotionConfig {
+  preset: MotionPreset;
+  startFrame: number;
+  durationFrames: number;
+  damping: number;
+  stiffness: number;
+  distancePx?: number;
+  rotationDeg?: number;
+  loopEffect?: LoopEffect;
+  loopIntensity?: number;
+  exitEffect?: ExitEffect;
+}
+
+export interface ExtractedLayer {
+  id: string;
+  name: string;
+  category: LayerCategory;
+  shape: ShapeGeometry;
+  /** Pixel bounding box relative to source image natural dimensions */
+  bbox: PixelBox;
+  /** Z-order stack index (higher = rendered on top) */
+  zIndex: number;
+  visible: boolean;
+  locked: boolean;
+  confidence: number;
+  sourceMethod: 'ai-scan' | 'shape-scan' | 'smart-select' | 'manual-crop';
+  cleanup: CleanupOptions;
+  motion: MotionConfig;
+  /** Base64 transparent PNG data URL */
+  previewDataUrl?: string;
+}
+
+export interface CompositionConfig {
+  width: number;
+  height: number;
+  fps: number;
+  durationInFrames: number;
+  backgroundType: 'transparent' | 'white' | 'dark' | 'custom';
+  customBgColor: string;
+  staggerFrames: number;
+}
+
+export interface SourceImageAsset {
+  id: string;
+  name: string;
+  url: string;
+  width: number;
+  height: number;
+}

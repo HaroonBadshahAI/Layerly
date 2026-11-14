@@ -1,0 +1,6 @@
+{
+  "name": "LayerMotion",
+  "description": "AI-powered motion graphic layer auto-cropper, smart selection studio, and Remotion composition generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
