@@ -77,21 +77,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   if (!sourceAsset) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-8 bg-[#0D1017] text-center">
-        <div className="max-w-md border border-slate-800 bg-[#131822] rounded-xl p-8">
-          <div className="w-12 h-12 rounded-lg bg-slate-800/80 border border-slate-700 flex items-center justify-center mx-auto mb-4 text-orange-400">
-            <Layers className="w-6 h-6" />
+      <div className="flex-1 flex flex-col items-center justify-center p-8 bg-[#090A0D] text-center">
+        <div className="max-w-md border border-white/[0.08] bg-[#101217] rounded-xl p-8">
+          <div className="w-11 h-11 rounded-lg bg-[#181B23] border border-white/[0.08] flex items-center justify-center mx-auto mb-4 text-orange-400">
+            <Layers className="w-5 h-5" />
           </div>
-          <h2 className="text-lg font-semibold text-slate-100 mb-2">
+          <h2 className="text-base font-semibold text-zinc-100 mb-2">
             Load an image to separate layers
           </h2>
-          <p className="text-sm text-slate-400 mb-6">
+          <p className="text-xs text-zinc-400 mb-6 leading-relaxed">
             Upload a UI mockup, geometric graphic, or object illustration to auto-crop elements into transparent PNG layers for Remotion.
           </p>
           <button
             type="button"
             onClick={onUploadClick}
-            className="px-5 py-2.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 font-semibold text-sm transition-colors cursor-pointer"
+            className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-zinc-950 font-semibold text-xs transition-colors cursor-pointer"
           >
             Upload Image
           </button>
@@ -190,116 +190,113 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const sortedLayers = [...layers].sort((a, b) => a.zIndex - b.zIndex);
 
   return (
-    <div className="flex-1 flex flex-col min-w-0 bg-[#0D1017] relative overflow-hidden">
-      {/* Canvas Sub-Toolbar */}
-      <div className="min-h-12 px-3 sm:px-4 py-2 border-b border-slate-800/80 bg-[#111621] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
-        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+    <div className="flex-1 flex flex-col min-w-0 bg-[#090A0D] relative overflow-hidden">
+      {/* Single-Row Studio Sub-Toolbar */}
+      <div className="h-11 px-3 border-b border-white/[0.07] bg-[#101217] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onToggleLeft}
             aria-expanded={leftOpen}
             aria-label={leftOpen ? 'Hide layers sidebar' : 'Show layers sidebar'}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               leftOpen
-                ? 'border-slate-700 bg-slate-800/70 text-slate-100'
-                : 'border-slate-800 bg-[#0B0E15] text-slate-300 hover:text-white hover:border-slate-700'
+                ? 'border-white/[0.12] bg-[#181B23] text-zinc-100'
+                : 'border-white/[0.07] bg-[#0B0D11] text-zinc-300 hover:text-white'
             }`}
           >
             <PanelLeft className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Layers</span>
+            <span className="hidden xl:inline">Layers</span>
           </button>
 
-          <div className="flex items-center gap-1 p-1 bg-[#0B0E15] rounded-lg border border-slate-800/80">
+          <div className="flex items-center gap-0.5 p-0.5 bg-[#0B0D11] rounded-md border border-white/[0.08]">
             <button
               type="button"
               onClick={() => onToolModeChange('smart-select')}
               aria-label="Smart Select tool"
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 toolMode === 'smart-select'
-                  ? 'bg-orange-500 text-slate-950 font-semibold'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                  ? 'bg-orange-500 text-zinc-950 font-semibold'
+                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
               }`}
             >
               <Crosshair className="w-3.5 h-3.5" />
-              Smart Select
+              <span>Smart Select</span>
             </button>
             <button
               type="button"
               onClick={() => onToolModeChange('manual-crop')}
               aria-label="Box Crop tool"
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 toolMode === 'manual-crop'
-                  ? 'bg-orange-500 text-slate-950 font-semibold'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                  ? 'bg-orange-500 text-zinc-950 font-semibold'
+                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
               }`}
             >
               <SquareDashedMousePointer className="w-3.5 h-3.5" />
-              Box Crop
+              <span>Box Crop</span>
             </button>
             <button
               type="button"
               onClick={() => onToolModeChange('inspect')}
               aria-label="Inspect and Move Layers tool"
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 toolMode === 'inspect'
-                  ? 'bg-orange-500 text-slate-950 font-semibold'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                  ? 'bg-orange-500 text-zinc-950 font-semibold'
+                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
               }`}
             >
               <MousePointer className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Select &amp; Move</span>
-              <span className="sm:hidden">Move</span>
+              <span className="hidden xl:inline">Select &amp; Move</span>
+              <span className="xl:hidden">Move</span>
             </button>
           </div>
         </div>
 
-        {/* View Mode: Original Source vs Isolated Transparent Cutouts */}
-        <div className="flex items-center gap-2 ml-auto">
-          <div className="flex items-center gap-1 p-1 bg-[#0B0E15] rounded-lg border border-slate-800/80">
+        <div className="flex items-center gap-1.5 ml-auto shrink-0">
+          <div className="flex items-center gap-0.5 p-0.5 bg-[#0B0D11] rounded-md border border-white/[0.08]">
             <button
               type="button"
               onClick={() => setViewMode('source')}
-              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 viewMode === 'source'
-                  ? 'bg-slate-800 text-slate-100'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-[#1D2029] text-zinc-100'
+                  : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              <span className="hidden sm:inline">Source Overlay</span>
-              <span className="sm:hidden">Source</span>
+              Source
             </button>
             <button
               type="button"
               onClick={() => setViewMode('isolated')}
-              className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 viewMode === 'isolated'
-                  ? 'bg-slate-800 text-slate-100'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-[#1D2029] text-zinc-100'
+                  : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              <Eye className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Transparent Cutouts</span>
-              <span className="sm:hidden">Cutouts</span>
+              <Eye className="w-3 h-3" />
+              <span>Cutouts</span>
             </button>
           </div>
 
-          <div className="hidden md:flex items-center gap-1 border border-slate-800/80 bg-[#0B0E15] rounded-lg px-1.5 py-1">
+          <div className="hidden md:flex items-center gap-0.5 border border-white/[0.08] bg-[#0B0D11] rounded-md px-1 py-0.5">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.15).toFixed(2))))}
               aria-label="Zoom out"
-              className="p-1 text-slate-400 hover:text-white rounded cursor-pointer"
+              className="p-1 text-zinc-400 hover:text-white rounded cursor-pointer"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
-            <span className="font-mono text-xs text-slate-300 w-12 text-center">
+            <span className="font-mono text-[11px] text-zinc-300 w-10 text-center">
               {Math.round(zoom * 100)}%
             </span>
             <button
               type="button"
               onClick={() => setZoom((z) => Math.min(2, Number((z + 0.15).toFixed(2))))}
               aria-label="Zoom in"
-              className="p-1 text-slate-400 hover:text-white rounded cursor-pointer"
+              className="p-1 text-zinc-400 hover:text-white rounded cursor-pointer"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
@@ -307,9 +304,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               type="button"
               onClick={() => setZoom(1)}
               aria-label="Reset zoom"
-              className="p-1 text-slate-400 hover:text-white rounded cursor-pointer"
+              className="p-1 text-zinc-400 hover:text-white rounded cursor-pointer"
             >
-              <Maximize2 className="w-3.5 h-3.5" />
+              <Maximize2 className="w-3 h-3" />
             </button>
           </div>
 
@@ -318,44 +315,44 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             onClick={onToggleRight}
             aria-expanded={rightOpen}
             aria-label={rightOpen ? 'Hide inspector sidebar' : 'Show inspector sidebar'}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               rightOpen
-                ? 'border-slate-700 bg-slate-800/70 text-slate-100'
-                : 'border-slate-800 bg-[#0B0E15] text-slate-300 hover:text-white hover:border-slate-700'
+                ? 'border-white/[0.12] bg-[#181B23] text-zinc-100'
+                : 'border-white/[0.07] bg-[#0B0D11] text-zinc-300 hover:text-white'
             }`}
           >
             <PanelRight className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Inspector</span>
+            <span className="hidden xl:inline">Inspector</span>
           </button>
         </div>
       </div>
 
-      {/* Contextual Helper Strip (clean unboxed text) */}
-      <div className="px-3 sm:px-4 py-2 border-b border-slate-800/50 bg-[#0F141E] flex items-center justify-between text-xs text-slate-400 shrink-0 gap-2">
+      {/* Contextual Helper Strip */}
+      <div className="px-3.5 py-1.5 border-b border-white/[0.05] bg-[#0D0F14] flex items-center justify-between text-[11px] text-zinc-400 shrink-0 gap-2">
         <div className="flex items-center gap-2 truncate min-w-0">
-          <span className="text-slate-200 font-medium whitespace-nowrap">
+          <span className="text-zinc-200 font-medium whitespace-nowrap">
             {toolMode === 'smart-select'
-              ? 'Smart Select active'
+              ? 'Smart Select'
               : toolMode === 'manual-crop'
-              ? 'Box Crop active'
-              : 'Select & Move active'}
+              ? 'Box Crop'
+              : 'Select & Move'}
           </span>
-          <span className="hidden sm:inline" aria-hidden="true">·</span>
-          <span className="hidden sm:inline truncate">
+          <span className="hidden sm:inline text-zinc-600" aria-hidden="true">·</span>
+          <span className="hidden sm:inline truncate text-zinc-400">
             {toolMode === 'smart-select'
               ? 'Click any button, card, shape, or object to auto-isolate its transparent layer'
               : toolMode === 'manual-crop'
-              ? 'Drag a rectangle around any element to extract a new transparent asset'
+              ? 'Drag a rectangle around any element to extract a transparent asset'
               : 'Click a bounding box to inspect or drag to reposition'}
           </span>
         </div>
-        <div className="font-mono text-slate-400 whitespace-nowrap shrink-0">
-          {sourceAsset.width} × {sourceAsset.height} px · {layers.length} layers
+        <div className="font-mono text-zinc-500 whitespace-nowrap shrink-0">
+          {sourceAsset.width} × {sourceAsset.height} · {layers.length} layers
         </div>
       </div>
 
       {/* Interactive Viewport Stage */}
-      <div className="flex-1 overflow-auto flex items-center justify-center p-3 sm:p-6 checkerboard-bg relative">
+      <div className="flex-1 overflow-auto flex items-center justify-center p-4 sm:p-6 checkerboard-bg relative">
         <div
           ref={stageRef}
           data-testid="interactive-canvas-stage"
@@ -382,7 +379,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 ? 'crosshair'
                 : 'default',
           }}
-          className="relative isolate select-none shadow-2xl border border-slate-700/70 rounded-md overflow-hidden shrink-0 transition-transform duration-100"
+          className="relative isolate select-none shadow-2xl border border-white/[0.12] rounded-lg overflow-hidden shrink-0 transition-transform duration-100"
         >
           {viewMode === 'source' ? (
             <img
@@ -450,8 +447,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                       startClientY: e.clientY,
                       origBox: layer.bbox,
                     });
-                  } else if (toolMode === 'smart-select') {
-                    // Let clicks fall through to smart-select coordinates unless clicking label badge
                   }
                 }}
                 onClick={(e) => {
@@ -471,23 +466,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   top: `${topPct}%`,
                   width: `${widthPct}%`,
                   height: `${heightPct}%`,
-                  borderColor: isSelected ? '#F97316' : isHovered ? color : `${color}88`,
+                  borderColor: isSelected ? '#F97316' : isHovered ? color : `${color}70`,
                   backgroundColor: isSelected
                     ? 'rgba(249, 115, 22, 0.08)'
                     : isHovered
-                    ? 'rgba(255, 255, 255, 0.06)'
+                    ? 'rgba(255, 255, 255, 0.05)'
                     : 'transparent',
                   pointerEvents: toolMode === 'inspect' ? 'auto' : 'none',
                   zIndex: isSelected ? 40 : 10 + layer.zIndex,
                 }}
                 className={`absolute border-[1.5px] transition-colors ${
-                  isSelected ? 'border-solid shadow-[0_0_0_1px_rgba(249,115,22,0.4)]' : 'border-dashed'
+                  isSelected ? 'border-solid shadow-[0_0_0_1px_rgba(249,115,22,0.35)]' : 'border-dashed'
                 }`}
               >
                 {(isSelected || isHovered) && (
                   <div
                     style={{ backgroundColor: isSelected ? '#F97316' : color }}
-                    className="absolute -top-6 left-0 px-1.5 py-0.5 rounded text-[11px] font-medium text-slate-950 whitespace-nowrap shadow-sm pointer-events-none"
+                    className="absolute -top-6 left-0 px-1.5 py-0.5 rounded text-[11px] font-medium text-zinc-950 whitespace-nowrap shadow-sm pointer-events-none"
                   >
                     {layer.name} · {layer.shape}
                   </div>
@@ -522,10 +517,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
           {/* Loading Overlay */}
           {isProcessing && (
-            <div className="absolute inset-0 bg-slate-950/65 backdrop-blur-[2px] flex items-center justify-center z-50">
-              <div className="px-5 py-3.5 rounded-lg bg-[#141923] border border-slate-700 flex items-center gap-3 shadow-xl">
+            <div className="absolute inset-0 bg-black/70 flex items-center justify-center z-50">
+              <div className="px-4 py-3 rounded-lg bg-[#101217] border border-white/[0.12] flex items-center gap-3 shadow-2xl">
                 <div className="w-4 h-4 border-2 border-orange-500 border-t-transparent rounded-full animate-spin shrink-0" />
-                <span className="text-sm font-medium text-slate-100">{processingLabel}</span>
+                <span className="text-xs font-medium text-zinc-100">{processingLabel}</span>
                 <button
                   type="button"
                   onClick={onStopAi}

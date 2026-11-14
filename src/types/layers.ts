@@ -61,6 +61,8 @@ export interface CleanupOptions {
   bgColor?: [number, number, number];
   /** Estimate background color from the crop's own perimeter instead of the full canvas backdrop */
   useLocalCropBg?: boolean;
+  /** Preserve all multi-color object regions instead of isolating a single seed color */
+  preserveMultiColorObject?: boolean;
 }
 
 export interface MotionConfig {
@@ -112,3 +114,46 @@ export interface SourceImageAsset {
   width: number;
   height: number;
 }
+
+export type MotionStyleTheme =
+  | 'clean-ui'
+  | 'swiss-motion'
+  | 'paper-cut'
+  | 'blueprint';
+
+export interface VectorContourPath {
+  fill: string;
+  d: string;
+  areaRatio: number;
+}
+
+export interface AnalyzedLayerCodeSpec {
+  id: string;
+  name: string;
+  category: LayerCategory;
+  shape: ShapeGeometry;
+  bbox: PixelBox;
+  zIndex: number;
+  primaryColor: string;
+  secondaryColor: string;
+  strokeColor: string;
+  borderRadiusPx: number;
+  renderKind: 'rect' | 'pill' | 'circle' | 'svg-vector';
+  svgViewBox?: string;
+  vectorPaths: VectorContourPath[];
+  preset: MotionPreset;
+  startFrame: number;
+  damping: number;
+  stiffness: number;
+}
+
+export interface CodeSceneSpec {
+  width: number;
+  height: number;
+  fps: number;
+  durationInFrames: number;
+  backgroundColor: string;
+  theme: MotionStyleTheme;
+  elements: AnalyzedLayerCodeSpec[];
+}
+

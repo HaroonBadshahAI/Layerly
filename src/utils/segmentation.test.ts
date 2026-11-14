@@ -8,7 +8,9 @@ import {
   smartSelectAtPoint,
 } from './segmentation';
 import { computeLayerFrameTransform } from './motionMath';
+import { parseGeminiApiError } from './aiErrors';
 import { generateRemotionCode, sanitizeLayerFilename } from './remotionCodegen';
+import { analyzeLayersToCodeSpec, generateRealCodeFromSpec } from './imageToCode';
 import type { CompositionConfig, ExtractedLayer } from '../types/layers';
 
 function createBuffer(width: number, height: number, fill: [number, number, number, number]) {
@@ -315,3 +317,230 @@ test('computeLayerFrameTransform computes entrance, loop, and exit transforms de
   );
   assert.equal(endTf.opacity, 0);
 });
+
+test('parseGeminiApiError detects 429 RESOURCE_EXHAUSTED JSON and returns clean message', () => {
+  const raw429 = JSON.stringify({
+    error: {
+      code: 429,
+      message:
+        'You exceeded your current quota, please check your plan and billing details. Please retry in 58m30.84955922s.',
+      status: 'RESOURCE_EXHAUSTED',
+    },
+  });
+  const parsed = parseGeminiApiError(new Error(raw429));
+  assert.equal(parsed.httpStatus, 429);
+  assert.equal(parsed.code, 'QUOTA_EXCEEDED');
+  assert.ok(parsed.retryAfterSeconds && parsed.retryAfterSeconds > 3000);
+  assert.ok(!parsed.userMessage.includes('{'));
+  assert.ok(parsed.userMessage.includes('Local mode'));
+});
+
+test('smartSelectAtPoint groups multi-color object parts (airplane/person) into one whole object', () => {
+  const w = 140;
+  const h = 100;
+  const buf = createBuffer(w, h, [255, 255, 255, 255]);
+
+  // Multi-color organic object (e.g. grey body + orange tail + dark wing + blue cockpit)
+  drawRect(buf, w, 30, 35, 70, 22, [190, 196, 204, 255]); // grey body
+  drawRect(buf, w, 24, 18, 18, 22, [249, 115, 22, 255]);  // orange tail touching body
+  drawRect(buf, w, 52, 50, 28, 18, [60, 68, 78, 255]);    // dark wing touching body
+  drawRect(buf, w, 86, 38, 12, 8, [30, 64, 175, 255]);    // blue window
+
+  // Clicking on the orange tail at (30, 24) MUST return the ENTIRE multi-color object (~x:20..104, y:14..72)
+  const selection = smartSelectAtPoint(buf, w, h, 30, 24, 36);
+  assert.ok(selection !== null);
+  assert.equal(selection.isMultiColorObject, true);
+  assert.ok(selection.bbox.width >= 72, `expected full object width >= 72, got ${selection.bbox.width}`);
+  assert.ok(selection.bbox.height >= 48, `expected full object height >= 48, got ${selection.bbox.height}`);
+});
+
+test('scanConnectedComponents prioritizes big objects first and keeps multi-color object unified', () => {
+  const w = 160;
+  const h = 100;
+  const buf = createBuffer(w, h, [255, 255, 255, 255]);
+
+  // Small circle (radius 10 -> area ~314)
+  drawCircle(buf, w, 24, 24, 10, [16, 185, 129, 255]);
+
+  // Large multi-color object (area ~2400)
+  drawRect(buf, w, 65, 20, 75, 26, [210, 214, 220, 255]);
+  drawRect(buf, w, 65, 10, 20, 14, [249, 115, 22, 255]);
+  drawRect(buf, w, 88, 42, 34, 18, [31, 36, 42, 255]);
+
+  const regions = scanConnectedComponents(buf, w, h, 36, 120);
+  assert.equal(regions.length, 2);
+  // Biggest object must be ranked first
+  assert.ok(regions[0].area > regions[1].area);
+  assert.ok(regions[0].bbox.width >= 70);
+  assert.equal(regions[1].shape, 'circle');
+});
+
+test('applyTransparentCleanup preserves all colors on multi-color objects', () => {
+  const w = 50;
+  const h = 40;
+  const buf = createBuffer(w, h, [255, 255, 255, 255]);
+  drawRect(buf, w, 10, 10, 20, 20, [200, 200, 200, 255]);
+  drawRect(buf, w, 26, 10, 14, 20, [249, 115, 22, 255]);
+
+  const cleaned = applyTransparentCleanup(buf, w, h, {
+    tolerance: 32,
+    edgeFeather: 0,
+    punchInteriorHoles: false,
+    preserveEnclosedChildren: true,
+    defringe: false,
+    seedPoint: { x: 15, y: 15 },
+    bgColor: [255, 255, 255],
+    preserveMultiColorObject: true,
+  });
+
+  // Outer white corner transparent
+  assert.equal(cleaned[3], 0);
+  // Both grey side AND orange side stay 100% opaque
+  assert.equal(cleaned[(15 * w + 15) * 4 + 3], 255);
+  assert.equal(cleaned[(15 * w + 32) * 4 + 3], 255);
+});
+
+test('analyzeLayersToCodeSpec and generateRealCodeFromSpec convert graphic layers into SVG + React/Remotion TSX', () => {
+  const w = 120;
+  const h = 80;
+  const buf = createBuffer(w, h, [250, 250, 250, 255]);
+  // Multi-tone organic object
+  drawRect(buf, w, 15, 15, 45, 25, [249, 115, 22, 255]);
+  drawRect(buf, w, 30, 22, 20, 12, [30, 41, 59, 255]);
+  // Circle shape
+  drawCircle(buf, w, 92, 42, 16, [15, 23, 42, 255]);
+
+  const layers: ExtractedLayer[] = [
+    {
+      id: 'obj-1',
+      name: 'Hero Graphic',
+      category: 'object',
+      shape: 'organic',
+      bbox: { x: 12, y: 12, width: 52, height: 32 },
+      zIndex: 1,
+      visible: true,
+      locked: false,
+      confidence: 0.95,
+      sourceMethod: 'shape-scan',
+      cleanup: {
+        tolerance: 36,
+        edgeFeather: 0,
+        punchInteriorHoles: false,
+        preserveEnclosedChildren: true,
+        defringe: false,
+        preserveMultiColorObject: true,
+      },
+      motion: {
+        preset: 'fly-diagonal',
+        startFrame: 0,
+        durationFrames: 30,
+        damping: 14,
+        stiffness: 135,
+      },
+    },
+    {
+      id: 'circ-1',
+      name: 'Circle Badge',
+      category: 'shape',
+      shape: 'circle',
+      bbox: { x: 74, y: 24, width: 36, height: 36 },
+      zIndex: 2,
+      visible: true,
+      locked: false,
+      confidence: 0.96,
+      sourceMethod: 'shape-scan',
+      cleanup: {
+        tolerance: 36,
+        edgeFeather: 0,
+        punchInteriorHoles: false,
+        preserveEnclosedChildren: true,
+        defringe: false,
+      },
+      motion: {
+        preset: 'pop-spring',
+        startFrame: 6,
+        durationFrames: 30,
+        damping: 14,
+        stiffness: 135,
+      },
+    },
+  ];
+
+  const config: CompositionConfig = {
+    width: w,
+    height: h,
+    fps: 30,
+    durationInFrames: 120,
+    backgroundType: 'transparent',
+    customBgColor: '#0D1017',
+    staggerFrames: 6,
+  };
+
+  const spec = analyzeLayersToCodeSpec({ data: buf, width: w, height: h }, layers, config, 'swiss-motion');
+  assert.equal(spec.elements.length, 2);
+  assert.ok(spec.elements[0].vectorPaths.length >= 1);
+  assert.ok(spec.elements[0].vectorPaths[0].d.startsWith('M '));
+
+  const remotionCode = generateRealCodeFromSpec(spec, 'remotion-tsx');
+  assert.ok(remotionCode.includes('ConvertedImageScene'));
+  assert.ok(remotionCode.includes('<svg'));
+  assert.ok(remotionCode.includes('<path'));
+  assert.ok(!remotionCode.includes('staticFile('));
+
+  const tailwindCode = generateRealCodeFromSpec(spec, 'react-tailwind');
+  assert.ok(tailwindCode.includes('ConvertedGraphicView'));
+  assert.ok(tailwindCode.includes('<svg'));
+});
+
+test('smartSelectAtPoint and applyTransparentCleanup preserve shaded off-white parts separated by dark outline on white backdrop', () => {
+  const w = 160;
+  const h = 100;
+  const buf = createBuffer(w, h, [255, 255, 255, 255]);
+
+  // Thin dark outline enclosing an off-white shaded fuselage + orange tail + dark engine
+  drawRect(buf, w, 30, 32, 90, 26, [38, 42, 48, 255]);
+  drawRect(buf, w, 33, 35, 84, 20, [238, 240, 244, 255]); // off-white fuselage (only ~15 RGB diff from white!)
+  drawRect(buf, w, 24, 16, 22, 20, [249, 115, 22, 255]);  // orange tail touching fuselage
+  drawRect(buf, w, 65, 50, 24, 16, [55, 62, 70, 255]);    // dark engine touching fuselage
+
+  // Clicking on the orange tail at (30, 22) should select the ENTIRE object including off-white fuselage
+  const selection = smartSelectAtPoint(buf, w, h, 30, 22, 36);
+  assert.ok(selection !== null);
+  assert.ok(selection.bbox.width >= 90, `expected whole object width >= 90, got ${selection.bbox.width}`);
+  assert.ok(selection.bbox.height >= 45, `expected whole object height >= 45, got ${selection.bbox.height}`);
+
+  // Clean cropped region and ensure off-white fuselage pixel stays opaque (alpha = 255) while backdrop corner is transparent
+  const cropW = selection.bbox.width;
+  const cropH = selection.bbox.height;
+  const crop = new Uint8ClampedArray(cropW * cropH * 4);
+  for (let y = 0; y < cropH; y++) {
+    for (let x = 0; x < cropW; x++) {
+      const srcI = ((selection.bbox.y + y) * w + (selection.bbox.x + x)) * 4;
+      const dstI = (y * cropW + x) * 4;
+      crop[dstI] = buf[srcI];
+      crop[dstI + 1] = buf[srcI + 1];
+      crop[dstI + 2] = buf[srcI + 2];
+      crop[dstI + 3] = buf[srcI + 3];
+    }
+  }
+
+  const cleaned = applyTransparentCleanup(crop, cropW, cropH, {
+    tolerance: 24,
+    edgeFeather: 0,
+    punchInteriorHoles: false,
+    preserveEnclosedChildren: true,
+    defringe: false,
+    seedPoint: selection.seedPoint,
+    bgColor: [255, 255, 255],
+    preserveMultiColorObject: true,
+  });
+
+  // Outer pure-white corner must be transparent
+  assert.equal(cleaned[3], 0);
+  // Off-white fuselage center at (80 - bbox.x, 45 - bbox.y) must stay 100% opaque
+  const lx = 80 - selection.bbox.x;
+  const ly = 45 - selection.bbox.y;
+  assert.equal(cleaned[(ly * cropW + lx) * 4 + 3], 255);
+});
+
+

@@ -10,8 +10,8 @@
 
   body {
     font-family: var(--font-sans);
-    background-color: #0D1017;
-    color: #F1F5F9;
+    background-color: #090A0D;
+    color: #F4F5F7;
   }
 
   h1, h2, h3, .font-display {
@@ -25,39 +25,39 @@
 }
 
 .checkerboard-bg {
-  background-color: #161B26;
+  background-color: #111319;
   background-image:
-    linear-gradient(45deg, #1E2534 25%, transparent 25%),
-    linear-gradient(-45deg, #1E2534 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #1E2534 75%),
-    linear-gradient(-45deg, transparent 75%, #1E2534 75%);
+    linear-gradient(45deg, #171A22 25%, transparent 25%),
+    linear-gradient(-45deg, #171A22 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #171A22 75%),
+    linear-gradient(-45deg, transparent 75%, #171A22 75%);
   background-size: 16px 16px;
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
 
 .checkerboard-light {
-  background-color: #E2E8F0;
+  background-color: #E5E7EB;
   background-image:
-    linear-gradient(45deg, #CBD5E1 25%, transparent 25%),
-    linear-gradient(-45deg, #CBD5E1 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #CBD5E1 75%),
-    linear-gradient(-45deg, transparent 75%, #CBD5E1 75%);
+    linear-gradient(45deg, #D1D5DB 25%, transparent 25%),
+    linear-gradient(-45deg, #D1D5DB 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #D1D5DB 75%),
+    linear-gradient(-45deg, transparent 75%, #D1D5DB 75%);
   background-size: 14px 14px;
   background-position: 0 0, 0 7px, 7px -7px, -7px 0;
 }
 
 /* Custom thin studio scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.38);
+  background: rgba(255, 255, 255, 0.28);
 }

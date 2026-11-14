@@ -7,7 +7,8 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, Type, type GenerateContentParameters } from '@google/genai';
+import { parseGeminiApiError } from './src/utils/aiErrors';
 
 const execFileAsync = promisify(execFile);
 
@@ -42,6 +43,27 @@ function parseJsonSafe<T>(raw: string | undefined, fallback: T): T {
   return JSON.parse(cleaned) as T;
 }
 
+async function generateWithModelFallback(
+  ai: GoogleGenAI,
+  params: Omit<GenerateContentParameters, 'model'>
+) {
+  try {
+    return await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      ...params,
+    });
+  } catch (err) {
+    const parsed = parseGeminiApiError(err);
+    if (parsed.code === 'QUOTA_EXCEEDED' || parsed.httpStatus === 503) {
+      return await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        ...params,
+      });
+    }
+    throw err;
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '100mb' }));
@@ -74,19 +96,20 @@ async function startServer() {
           ? 'Focus specifically on distinct physical or illustrative objects: humans, people, vehicles, airplanes, animals, products, or props.'
           : 'Detect ALL distinct visual layers suitable for motion graphic animation: UI elements (buttons, cards, icons, pills, text blocks), geometric shapes (rectangles, squares, circles), and distinct objects (humans, airplanes, vehicles, props).';
 
-      const prompt = `You are a precision motion-graphics layer separation engine for Remotion.
-Analyze the provided image and segment it into clean, individual animatable layers.
+      const prompt = `You are a SAM-style object-first motion-graphics layer separation engine for Remotion.
+Analyze the provided image and segment it into clean, COMPLETE animatable objects and UI layers.
 ${focusInstruction}
 
-Rules:
-- Return coordinates in normalized 0..1000 image space: ymin, xmin, ymax, xmax.
-- Keep bounding boxes tight around each element without clipping edges.
-- Order layers from back-to-front using zIndex (1 = furthest back layer, higher = foreground overlays/buttons).
-- Suggest an appropriate Remotion entrance preset for each layer: one of "pop-spring", "slide-up", "slide-left", "fly-diagonal", "scale-fade", "float-idle".
-- Set punchInteriorHoles=true for objects/icons with white background gaps inside them (like text, icons, or vehicles with open spaces), and preserveEnclosedChildren=true for filled UI containers like buttons or cards that contain text/icons inside them.`;
+CRITICAL OBJECT-FIRST RULES:
+1. Prioritize BIG, COMPLETE primary objects FIRST (e.g., entire human, entire airplane, entire vehicle, main UI card, hero geometric shape).
+2. NEVER segment by color alone! Keep multi-color parts of the same object together as ONE unified bounding box (e.g., an airplane's white body + grey wings + orange tail + black windows = ONE "Commercial Airplane" object; a person's head + shirt + pants + shoes = ONE "Person" object).
+3. Only separate distinct inner UI controls (e.g., a pill button or badge strictly inside a card) when they are genuine standalone interactive UI elements, NOT shading/stripes on an illustration.
+4. Return coordinates in normalized 0..1000 image space: ymin, xmin, ymax, xmax. Keep bounding boxes tight without clipping object edges.
+5. Order layers back-to-front using zIndex (1 = furthest back layer, higher = foreground overlays/buttons).
+6. Suggest a Remotion entrance preset: "pop-spring", "slide-up", "slide-left", "fly-diagonal", "scale-fade", or "float-idle".
+7. Set punchInteriorHoles=true ONLY for rings/icons/text with true background cutouts inside; set preserveEnclosedChildren=true for filled UI cards/buttons containing text/icons.`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithModelFallback(ai, {
         contents: {
           parts: [
             { inlineData: { mimeType, data } },
@@ -165,8 +188,12 @@ Rules:
 
       res.json({ layers: parsed.layers ?? [] });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to scan layers with AI.';
-      res.status(500).json({ error: message });
+      const parsed = parseGeminiApiError(error);
+      res.status(parsed.httpStatus).json({
+        error: parsed.userMessage,
+        code: parsed.code,
+        retryAfterSeconds: parsed.retryAfterSeconds,
+      });
     }
   });
 
@@ -186,15 +213,15 @@ Rules:
       const ai = getAiClient();
       const { mimeType, data } = parseBase64Image(imageDataUrl);
 
-      const prompt = `The user clicked on the image at normalized coordinates (x=${Math.round(
+      const prompt = `You are a SAM-style semantic object selector. The user clicked at normalized coordinates (x=${Math.round(
         xNorm
       )}, y=${Math.round(yNorm)}) where the image spans 0..1000 on both axes.
-Identify the exact single UI element, geometric shape, or object directly under that clicked coordinate.
-If the user clicked on a button or badge inside a card, select ONLY that button or badge, not the entire outer card.
-If the user clicked on a human, airplane, icon, or standalone shape, return its tight bounding box [ymin, xmin, ymax, xmax] in 0..1000 coordinates, a concise human-readable name, category, shape geometry, and cleanup hints.`;
+Identify the COMPLETE object, geometric shape, or standalone UI control directly under that coordinate — NEVER select only a single color patch of a larger object!
+- If the user clicked on part of a multi-color object (e.g., an airplane's wing/tail/stripe, or a person's shirt/face), return the tight bounding box of the ENTIRE object (whole airplane, whole person).
+- If the user clicked directly on a distinct UI button/pill/badge inside a card, return that complete button/pill (including its enclosed text/icon).
+- Return tight [ymin, xmin, ymax, xmax] in 0..1000 coordinates, a concise human-readable name, category, shape geometry, and cleanup hints.`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithModelFallback(ai, {
         contents: {
           parts: [
             { inlineData: { mimeType, data } },
@@ -245,8 +272,12 @@ If the user clicked on a human, airplane, icon, or standalone shape, return its 
       const parsed = parseJsonSafe<Record<string, unknown>>(response.text, {});
       res.json({ selection: parsed });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Smart selection AI call failed.';
-      res.status(500).json({ error: message });
+      const parsed = parseGeminiApiError(error);
+      res.status(parsed.httpStatus).json({
+        error: parsed.userMessage,
+        code: parsed.code,
+        retryAfterSeconds: parsed.retryAfterSeconds,
+      });
     }
   });
 
@@ -275,8 +306,7 @@ Recommend optimal transparent-background cleanup parameters so it composites cle
 - suggestedName (string): clean concise layer name.
 - notes (string): 1 short sentence describing the cleanup applied.`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithModelFallback(ai, {
         contents: {
           parts: [
             { inlineData: { mimeType, data } },
@@ -312,8 +342,85 @@ Recommend optimal transparent-background cleanup parameters so it composites cle
       const parsed = parseJsonSafe<Record<string, unknown>>(response.text, {});
       res.json({ refinement: parsed });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Layer refinement failed.';
-      res.status(500).json({ error: message });
+      const parsed = parseGeminiApiError(error);
+      res.status(parsed.httpStatus).json({
+        error: parsed.userMessage,
+        code: parsed.code,
+        retryAfterSeconds: parsed.retryAfterSeconds,
+      });
+    }
+  });
+
+  // 3b. AI Image-to-Code: Converts the uploaded image + detected layers into clean React/Remotion + SVG/Tailwind TSX code
+  app.post('/api/ai/image-to-code', async (req, res) => {
+    try {
+      const {
+        imageDataUrl,
+        styleTheme = 'clean-ui',
+        outputFormat = 'remotion-tsx',
+        width = 1280,
+        height = 853,
+        layersSummary = [],
+      } = req.body as {
+        imageDataUrl?: string;
+        styleTheme?: string;
+        outputFormat?: string;
+        width?: number;
+        height?: number;
+        layersSummary?: Array<{
+          name: string;
+          category: string;
+          shape: string;
+          bbox: { x: number; y: number; width: number; height: number };
+        }>;
+      };
+
+      if (!imageDataUrl) {
+        return res.status(400).json({ error: 'Missing imageDataUrl in request body.' });
+      }
+
+      const ai = getAiClient();
+      const { mimeType, data } = parseBase64Image(imageDataUrl);
+
+      const targetDesc =
+        outputFormat === 'react-tailwind'
+          ? 'a self-contained React + Tailwind CSS + inline SVG component named ConvertedGraphicView (no external image URLs or PNG files)'
+          : `a self-contained Remotion + React + inline SVG TSX scene named ConvertedImageScene (with RemotionRoot Composition width=${width}, height=${height}, fps=30, durationInFrames=120 using spring() and interpolate())`;
+
+      const prompt = `You are an expert motion-graphics and design-to-code engineer (inspired by Remotion and lemo-opuscar).
+Convert the uploaded image (${width}x${height}) into ${targetDesc}.
+Aesthetic style theme: "${styleTheme}" (clean-ui | swiss-motion | paper-cut | blueprint).
+Detected object & UI regions for layout alignment:
+${JSON.stringify(layersSummary.slice(0, 12))}
+
+Requirements:
+- Recreate all visible text, cards, buttons, pills, geometric shapes, and main objects faithfully using clean JSX, CSS/Tailwind, and inline <svg><path /></svg> graphics — NO raster <img> or external assets.
+- Match exact colors, typography hierarchy, rounded corners, and relative positions.
+- Keep the TSX valid, clean, and ready to copy-paste into a project. Return ONLY valid TypeScript/TSX source code without markdown fences.`;
+
+      const response = await generateWithModelFallback(ai, {
+        contents: {
+          parts: [
+            { inlineData: { mimeType, data } },
+            { text: prompt },
+          ],
+        },
+      });
+
+      const raw = (response.text ?? '').trim();
+      const code = raw
+        .replace(/^```(?:tsx|typescript|jsx|javascript)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+      res.json({ code });
+    } catch (error) {
+      const parsed = parseGeminiApiError(error);
+      res.status(parsed.httpStatus).json({
+        error: parsed.userMessage,
+        code: parsed.code,
+        retryAfterSeconds: parsed.retryAfterSeconds,
+      });
     }
   });
 
@@ -376,9 +483,39 @@ Recommend optimal transparent-background cleanup parameters so it composites cle
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: false,
+        ws: false,
       },
       appType: 'spa',
+    });
+    app.get('/@vite/client', (req, res, next) => {
+      const origWrite = res.write.bind(res);
+      const origEnd = res.end.bind(res);
+      const chunks: Buffer[] = [];
+      res.write = ((chunk: unknown) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        return true;
+      }) as typeof res.write;
+      res.end = ((chunk?: unknown) => {
+        if (chunk) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        }
+        res.write = origWrite;
+        res.end = origEnd;
+        if (res.statusCode === 304 || chunks.length === 0) {
+          return origEnd();
+        }
+        const body = Buffer.concat(chunks)
+          .toString('utf-8')
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled */'
+          );
+        res.removeHeader('Content-Length');
+        res.setHeader('Content-Type', 'application/javascript');
+        return origEnd(body);
+      }) as typeof res.end;
+      next();
     });
     app.use(vite.middlewares);
   } else {

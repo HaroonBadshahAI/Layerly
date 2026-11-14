@@ -1,20 +1,24 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Layers, Play, Code2, Download, AlertCircle, Info, X } from 'lucide-react';
 import type {
   CleanupOptions,
+  CodeSceneSpec,
   CompositionConfig,
   ExtractedLayer,
   MotionConfig,
+  MotionStyleTheme,
   PixelBox,
   ScanFilterMode,
   SourceImageAsset,
 } from './types/layers';
 import {
   DEFAULT_FLIGHT_ASSET_URL,
+  DEFAULT_STITCH_ASSET_URL,
   SAMPLE_SCENES,
   createShapesAndUiSampleUrl,
 } from './utils/presets';
 import {
+  analyzeSourceToCodeSpec,
   downloadDataUrl,
   exportRemotionZipBundle,
   loadImageToCanvas,
@@ -25,15 +29,18 @@ import {
   type LoadedSourceCanvas,
 } from './utils/canvasProcessor';
 import { findDuplicateCroppedLayer } from './utils/segmentation';
+import { generateRealCodeFromSpec, type CodeOutputFormat } from './utils/imageToCode';
+import { parseGeminiApiError } from './utils/aiErrors';
 import { exportCompositionToMp4 } from './utils/videoRenderer';
 import { sanitizeLayerFilename } from './utils/remotionCodegen';
 import { LeftToolRail } from './components/LeftToolRail';
 import { CanvasWorkspace, type CanvasToolMode } from './components/CanvasWorkspace';
 import { RemotionStage } from './components/RemotionStage';
+import { ImageToCodeWorkspace } from './components/ImageToCodeWorkspace';
 import { LayerInspector } from './components/LayerInspector';
 import { ExportModal } from './components/ExportModal';
 
-type WorkspaceMode = 'canvas' | 'remotion';
+type WorkspaceMode = 'canvas' | 'remotion' | 'code';
 
 function createResizedDataUrl(source: LoadedSourceCanvas, maxDim = 1024): string {
   const scale = Math.min(1, maxDim / Math.max(source.width, source.height));
@@ -73,7 +80,7 @@ export default function App() {
     mq.addEventListener('change', handleChange);
     return () => mq.removeEventListener('change', handleChange);
   }, []);
-  const [activeSampleId, setActiveSampleId] = useState<string>('flight-boarding-card');
+  const [activeSampleId, setActiveSampleId] = useState<string>('google-stitch-thumbnail');
   const [scanFilter, setScanFilter] = useState<ScanFilterMode>('all');
 
   const [sourceAsset, setSourceAsset] = useState<SourceImageAsset | null>(null);
@@ -107,9 +114,14 @@ export default function App() {
   const [mp4Phase, setMp4Phase] = useState('');
   const mp4AbortRef = useRef<AbortController | null>(null);
 
+  const [codeTheme, setCodeTheme] = useState<MotionStyleTheme>('clean-ui');
+  const [codeFormat, setCodeFormat] = useState<CodeOutputFormat>('remotion-tsx');
+  const [aiGeneratedCode, setAiGeneratedCode] = useState<string | null>(null);
+  const [isGeneratingAiCode, setIsGeneratingAiCode] = useState(false);
+
   const [compConfig, setCompConfig] = useState<CompositionConfig>({
-    width: 1280,
-    height: 853,
+    width: 1672,
+    height: 941,
     fps: 30,
     durationInFrames: 120,
     backgroundType: 'transparent',
@@ -134,7 +146,7 @@ export default function App() {
       startFrame: number
     ): ExtractedLayer => {
       const cleanup: CleanupOptions = {
-        tolerance: spec.cleanup?.tolerance ?? 38,
+        tolerance: spec.cleanup?.tolerance ?? 24,
         edgeFeather: spec.cleanup?.edgeFeather ?? 1,
         punchInteriorHoles: spec.cleanup?.punchInteriorHoles ?? false,
         preserveEnclosedChildren: spec.cleanup?.preserveEnclosedChildren ?? true,
@@ -142,6 +154,7 @@ export default function App() {
         seedPoint: spec.cleanup?.seedPoint,
         bgColor: loaded.bgColor,
         useLocalCropBg: spec.cleanup?.useLocalCropBg,
+        preserveMultiColorObject: spec.cleanup?.preserveMultiColorObject,
       };
       const previewDataUrl = renderLayerTransparentPng(loaded, spec.bbox, cleanup);
 
@@ -182,6 +195,7 @@ export default function App() {
     }
     setIsProcessing(false);
     setIsRefining(false);
+    setIsGeneratingAiCode(false);
     setInfoBanner('AI processing stopped.');
   }, []);
 
@@ -220,6 +234,7 @@ export default function App() {
       setErrorBanner(null);
       setInfoBanner(null);
       setRefinementNote(null);
+      setAiGeneratedCode(null);
 
       try {
         const loaded = await loadImageToCanvas(url);
@@ -239,6 +254,7 @@ export default function App() {
 
         const sample = SAMPLE_SCENES.find((s) => s.id === presetId);
         if (sample) {
+          const presetStagger = sample.defaultLayers.length >= 10 ? 3 : 6;
           const initialLayers = sample.defaultLayers.map((def, idx) => {
             const bbox = normalizedBoxToPixelBox(def.box, loaded.width, loaded.height);
             const seedPoint = def.seedPointNorm
@@ -271,13 +287,16 @@ export default function App() {
                 preset: def.preset,
                 sourceMethod: 'ai-scan',
                 cleanup: {
+                  tolerance: def.tolerance ?? 24,
                   punchInteriorHoles: def.punchInteriorHoles,
                   preserveEnclosedChildren: def.preserveEnclosedChildren,
+                  preserveMultiColorObject:
+                    def.preserveMultiColorObject ?? def.category === 'object',
                   useLocalCropBg: def.useLocalCropBg,
                   seedPoint,
                 },
               },
-              idx * 6
+              idx * presetStagger
             );
           });
           setLayers(initialLayers);
@@ -323,19 +342,26 @@ export default function App() {
     [buildLayerFromSpec]
   );
 
-  // Load the attached Flight Confirmation Graphic on first mount
+  // Load the uploaded Google Stitch graphic on first mount
   useEffect(() => {
     void loadSourceUrl(
-      DEFAULT_FLIGHT_ASSET_URL,
-      'Flight Confirmation Graphic',
-      'flight-boarding-card',
-      'flight-boarding-card'
+      DEFAULT_STITCH_ASSET_URL,
+      'Google Stitch — Build UI with AI',
+      'google-stitch-thumbnail',
+      'google-stitch-thumbnail'
     );
   }, [loadSourceUrl]);
 
   const handleSelectSample = (sampleId: string) => {
     setActiveSampleId(sampleId);
-    if (sampleId === 'flight-boarding-card') {
+    if (sampleId === 'google-stitch-thumbnail') {
+      void loadSourceUrl(
+        DEFAULT_STITCH_ASSET_URL,
+        'Google Stitch — Build UI with AI',
+        'google-stitch-thumbnail',
+        'google-stitch-thumbnail'
+      );
+    } else if (sampleId === 'flight-boarding-card') {
       void loadSourceUrl(
         DEFAULT_FLIGHT_ASSET_URL,
         'Flight Confirmation Graphic',
@@ -388,10 +414,13 @@ export default function App() {
 
       maxZ += 1;
       const idx = current.length + newLayers.length;
+      const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
       const created = buildLayerFromSpec(
         loaded,
         {
-          name: `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)} ${idx + 1}`,
+          name: isObj
+            ? `Object ${idx + 1} (${reg.shape})`
+            : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)} ${idx + 1}`,
           category: reg.category,
           shape: reg.shape,
           bbox: reg.bbox,
@@ -399,12 +428,15 @@ export default function App() {
           preset:
             reg.shape === 'circle' || reg.shape === 'pill'
               ? 'pop-spring'
+              : isObj
+              ? 'scale-fade'
               : 'slide-up',
           sourceMethod: 'shape-scan',
           cleanup: {
-            punchInteriorHoles: reg.shape === 'circle' || reg.shape === 'organic',
+            punchInteriorHoles: reg.shape === 'circle',
             preserveEnclosedChildren:
-              reg.shape === 'rectangle' || reg.shape === 'square',
+              reg.shape === 'rectangle' || reg.shape === 'square' || reg.shape === 'pill',
+            preserveMultiColorObject: isObj,
           },
         },
         idx * compConfig.staggerFrames
@@ -425,7 +457,7 @@ export default function App() {
     setSelectedLayerId(newLayers[0].id);
     if (skipped > 0) {
       setInfoBanner(
-        `Added ${newLayers.length} new layer(s); skipped ${skipped} already-cropped element(s).`
+        `Added ${newLayers.length} new layer(s) (big objects first); skipped ${skipped} already-cropped element(s).`
       );
     }
   };
@@ -459,6 +491,7 @@ export default function App() {
 
       const payload = (await res.json()) as {
         error?: string;
+        code?: string;
         layers?: Array<{
           name: string;
           category: ExtractedLayer['category'];
@@ -476,6 +509,15 @@ export default function App() {
       };
 
       if (!res.ok) {
+        if (res.status === 429 || payload.code === 'QUOTA_EXCEEDED') {
+          handleToggleAi(false);
+          handleQuickShapeScan();
+          setInfoBanner(
+            payload.error ||
+              'Gemini free-tier quota reached — switched to Local mode and scanned shapes locally.'
+          );
+          return;
+        }
         throw new Error(payload.error || 'AI layer scan failed.');
       }
 
@@ -491,7 +533,14 @@ export default function App() {
       let firstExisting: ExtractedLayer | null = null;
       let skipped = 0;
 
-      for (const item of aiItems) {
+      // Prioritize big complete objects first while preserving zIndex back-to-front ordering
+      const sortedAiItems = [...aiItems].sort((a, b) => {
+        const areaA = (a.xmax - a.xmin) * (a.ymax - a.ymin);
+        const areaB = (b.xmax - b.xmin) * (b.ymax - b.ymin);
+        return areaB - areaA;
+      });
+
+      for (const item of sortedAiItems) {
         const bbox = normalizedBoxToPixelBox(
           {
             ymin: item.ymin,
@@ -526,6 +575,7 @@ export default function App() {
             cleanup: {
               punchInteriorHoles: item.punchInteriorHoles,
               preserveEnclosedChildren: item.preserveEnclosedChildren,
+              preserveMultiColorObject: item.category === 'object',
             },
           },
           idx * compConfig.staggerFrames
@@ -543,20 +593,25 @@ export default function App() {
       }
 
       setLayers((prev) => [...prev, ...newLayers]);
-      setSelectedLayerId(newLayers[newLayers.length - 1].id);
+      setSelectedLayerId(newLayers[0].id);
       if (skipped > 0) {
         setInfoBanner(
-          `Added ${newLayers.length} new AI layer(s); skipped ${skipped} already-cropped element(s).`
+          `Added ${newLayers.length} new AI layer(s) (big objects first); skipped ${skipped} already-cropped element(s).`
         );
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
+      const parsedErr = parseGeminiApiError(err);
+      if (parsedErr.code === 'QUOTA_EXCEEDED') {
+        handleToggleAi(false);
+        handleQuickShapeScan();
+        setInfoBanner(parsedErr.userMessage);
+        return;
+      }
       setErrorBanner(
-        err instanceof Error
-          ? `${err.message} You can still use Quick Shape Scan or Smart Select.`
-          : 'AI Auto-Scan failed.'
+        `${parsedErr.userMessage} Quick Shape Scan and Smart Select remain available locally.`
       );
     } finally {
       if (aiAbortRef.current === controller) {
@@ -572,19 +627,23 @@ export default function App() {
     setErrorBanner(null);
     setInfoBanner(null);
 
-    // 1. Instant local region-growing Smart Select for immediate transparent isolation
-    const localReg = runLocalSmartSelect(loaded, pxX, pxY, 36);
+    // 1. Object-first Smart Select (groups multi-color objects, prioritizes big objects, isolates enclosed UI pills when clicked)
+    let localReg = runLocalSmartSelect(loaded, pxX, pxY, 36);
     const current = layersRef.current;
 
     if (localReg) {
       const duplicate = findDuplicateCroppedLayer(localReg.bbox, current);
       if (duplicate) {
-        setSelectedLayerId(duplicate.id);
-        setRefinementNote(null);
-        setInfoBanner(
-          `Already cropped: selected existing "${duplicate.name}" layer (duplicate crop prevented).`
-        );
-        return;
+        if (localReg.childCandidate && !findDuplicateCroppedLayer(localReg.childCandidate.bbox, current)) {
+          localReg = localReg.childCandidate;
+        } else {
+          setSelectedLayerId(duplicate.id);
+          setRefinementNote(null);
+          setInfoBanner(
+            `Already cropped: selected existing "${duplicate.name}" layer (duplicate crop prevented).`
+          );
+          return;
+        }
       }
     }
 
@@ -592,22 +651,26 @@ export default function App() {
 
     let createdId: string | null = null;
     if (localReg) {
+      const isObj = localReg.category === 'object' || Boolean(localReg.isMultiColorObject);
       const localLayer = buildLayerFromSpec(
         loaded,
         {
-          name: `Smart Selected ${
-            localReg.shape.charAt(0).toUpperCase() + localReg.shape.slice(1)
-          }`,
+          name: isObj
+            ? `Smart Object (${localReg.shape})`
+            : `Smart Selected ${
+                localReg.shape.charAt(0).toUpperCase() + localReg.shape.slice(1)
+              }`,
           category: localReg.category,
           shape: localReg.shape,
           bbox: localReg.bbox,
           zIndex: maxZ + 1,
-          preset: 'pop-spring',
+          preset: isObj ? 'scale-fade' : 'pop-spring',
           sourceMethod: 'smart-select',
           cleanup: {
             seedPoint: localReg.seedPoint,
             preserveEnclosedChildren: true,
             punchInteriorHoles: false,
+            preserveMultiColorObject: isObj,
           },
         },
         current.length * compConfig.staggerFrames
@@ -617,8 +680,11 @@ export default function App() {
       setSelectedLayerId(localLayer.id);
     }
 
-    // 2. Semantic AI Smart Selection refinement in background (only when AI is enabled)
-    if (!aiEnabled) return;
+    // 2. Semantic AI Smart Selection only when local segmentation missed or grabbed a tiny fragment (<1.2% of image)
+    const totalPixels = Math.max(1, loaded.width * loaded.height);
+    const localArea = localReg ? localReg.bbox.width * localReg.bbox.height : 0;
+    const needsAiFallback = !localReg || localArea / totalPixels < 0.012;
+    if (!aiEnabled || !needsAiFallback) return;
 
     const controller = new AbortController();
     aiAbortRef.current = controller;
@@ -635,6 +701,15 @@ export default function App() {
         signal: controller.signal,
       });
 
+      if (res.status === 429) {
+        const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+        handleToggleAi(false);
+        setInfoBanner(
+          errPayload.error ||
+            'Gemini free-tier quota reached — switched to Local mode. Local Smart Select remains active.'
+        );
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as {
         selection?: {
@@ -823,6 +898,7 @@ export default function App() {
       });
       const data = (await res.json()) as {
         error?: string;
+        code?: string;
         refinement?: {
           tolerance: number;
           edgeFeather: number;
@@ -834,6 +910,14 @@ export default function App() {
         };
       };
       if (!res.ok || !data.refinement) {
+        if (res.status === 429 || data.code === 'QUOTA_EXCEEDED') {
+          handleToggleAi(false);
+          setInfoBanner(
+            data.error ||
+              'Gemini free-tier quota reached — switched to Local mode. Adjust Edge Cleanup sliders manually anytime.'
+          );
+          return;
+        }
         throw new Error(data.error || 'AI Refine failed.');
       }
 
@@ -866,7 +950,13 @@ export default function App() {
         setRefinementNote('AI refinement stopped.');
         return;
       }
-      setErrorBanner(err instanceof Error ? err.message : 'AI Refine failed.');
+      const parsedErr = parseGeminiApiError(err);
+      if (parsedErr.code === 'QUOTA_EXCEEDED') {
+        handleToggleAi(false);
+        setInfoBanner(parsedErr.userMessage);
+        return;
+      }
+      setErrorBanner(parsedErr.userMessage);
     } finally {
       if (aiAbortRef.current === controller) {
         aiAbortRef.current = null;
@@ -952,10 +1042,90 @@ export default function App() {
 
   const selectedLayer = layers.find((l) => l.id === selectedLayerId) ?? null;
 
+  const codeSpec: CodeSceneSpec | null = useMemo(() => {
+    const loaded = sourceCanvasRef.current;
+    if (!loaded || !sourceAsset) return null;
+    return analyzeSourceToCodeSpec(loaded, layers, compConfig, codeTheme);
+  }, [sourceAsset, layers, compConfig, codeTheme]);
+
+  const generatedLocalCode = useMemo(() => {
+    if (!codeSpec) return '// Upload or select an image to convert to code.';
+    return generateRealCodeFromSpec(codeSpec, codeFormat);
+  }, [codeSpec, codeFormat]);
+
+  const handleGenerateAiCode = async () => {
+    const loaded = sourceCanvasRef.current;
+    if (!loaded || !aiEnabled) {
+      setInfoBanner('AI Assist is Off. Enable AI On for semantic code generation or copy Vector + JSX code.');
+      return;
+    }
+
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setIsGeneratingAiCode(true);
+    setErrorBanner(null);
+
+    try {
+      const imageDataUrl = createResizedDataUrl(loaded, 1024);
+      const res = await fetch('/api/ai/image-to-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageDataUrl,
+          styleTheme: codeTheme,
+          outputFormat: codeFormat,
+          width: compConfig.width,
+          height: compConfig.height,
+          layersSummary: layers.map((l) => ({
+            name: l.name,
+            category: l.category,
+            shape: l.shape,
+            bbox: l.bbox,
+          })),
+        }),
+        signal: controller.signal,
+      });
+
+      const data = (await res.json()) as { error?: string; code?: string; codeType?: string };
+      if (!res.ok) {
+        if (res.status === 429) {
+          handleToggleAi(false);
+          setInfoBanner(
+            data.error ||
+              'Gemini free-tier quota reached — switched to Local mode. Vector + JSX code conversion remains active.'
+          );
+          return;
+        }
+        throw new Error(data.error || 'AI Image-to-Code failed.');
+      }
+
+      if (data.code) {
+        setAiGeneratedCode(data.code);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      const parsedErr = parseGeminiApiError(err);
+      if (parsedErr.code === 'QUOTA_EXCEEDED') {
+        handleToggleAi(false);
+        setInfoBanner(parsedErr.userMessage);
+        return;
+      }
+      setErrorBanner(parsedErr.userMessage);
+    } finally {
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
+      setIsGeneratingAiCode(false);
+    }
+  };
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0D1017] text-slate-100 overflow-hidden">
-      {/* Top Bar Contract: 3 zones separated by gap-8 on desktop, compact single row on mobile */}
-      <header className="h-14 px-3 md:px-5 border-b border-slate-800/90 bg-[#0F141E] flex items-center justify-between gap-2 md:gap-8 shrink-0">
+    <div className="h-screen w-screen flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
+      {/* Top Bar Contract: 3 zones separated by gap-8 on desktop */}
+      <header className="h-13 px-3 md:px-5 border-b border-white/[0.07] bg-[#0B0C10] flex items-center justify-between gap-2 md:gap-8 shrink-0">
         {/* Zone 1: Single text element wordmark */}
         <a
           href="/"
@@ -965,14 +1135,14 @@ export default function App() {
         </a>
 
         {/* Zone 2: Clean single-line workspace navigation */}
-        <nav className="flex items-center gap-3 md:gap-6 text-xs md:text-sm font-medium overflow-x-auto">
+        <nav className="flex items-center gap-2.5 sm:gap-5 md:gap-7 text-xs md:text-sm font-medium overflow-x-auto">
           <button
             type="button"
             onClick={() => setWorkspaceMode('canvas')}
-            className={`flex items-center gap-1.5 py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'canvas'
                 ? 'border-orange-500 text-white'
-                : 'border-transparent text-slate-400 hover:text-slate-100'
+                : 'border-transparent text-zinc-400 hover:text-zinc-100'
             }`}
           >
             <Layers className="w-3.5 h-3.5 md:w-4 md:h-4" />
@@ -982,10 +1152,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setWorkspaceMode('remotion')}
-            className={`flex items-center gap-1.5 py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'remotion'
                 ? 'border-orange-500 text-white'
-                : 'border-transparent text-slate-400 hover:text-slate-100'
+                : 'border-transparent text-zinc-400 hover:text-zinc-100'
             }`}
           >
             <Play className="w-3.5 h-3.5 md:w-4 md:h-4" />
@@ -994,11 +1164,16 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setExportModalOpen(true)}
-            className="hidden sm:flex items-center gap-1.5 py-1 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => setWorkspaceMode('code')}
+            className={`flex items-center gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              workspaceMode === 'code'
+                ? 'border-orange-500 text-white'
+                : 'border-transparent text-zinc-400 hover:text-zinc-100'
+            }`}
           >
-            <Code2 className="w-4 h-4" />
-            Remotion Code
+            <Code2 className="w-3.5 h-3.5 md:w-4 md:h-4" />
+            <span className="sm:hidden">Code</span>
+            <span className="hidden sm:inline">Image → Code</span>
           </button>
         </nav>
 
@@ -1007,7 +1182,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setExportModalOpen(true)}
-            className="flex items-center gap-1.5 md:gap-2 px-2.5 md:px-4 py-1.5 md:py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 md:gap-2 px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-zinc-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export</span>
@@ -1018,7 +1193,7 @@ export default function App() {
 
       {/* Non-blocking Error & Info Banners */}
       {errorBanner && (
-        <div className="px-4 py-2 bg-rose-950/70 border-b border-rose-800/70 flex items-center justify-between gap-4 text-xs text-rose-200 shrink-0">
+        <div className="px-4 py-2 bg-rose-950/60 border-b border-rose-500/30 flex items-center justify-between gap-4 text-xs text-rose-200 shrink-0">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
             <span>{errorBanner}</span>
@@ -1037,7 +1212,7 @@ export default function App() {
       {infoBanner && !errorBanner && (
         <div
           role="status"
-          className="px-4 py-2 bg-sky-950/60 border-b border-sky-800/70 flex items-center justify-between gap-4 text-xs text-sky-200 shrink-0"
+          className="px-4 py-2 bg-[#141720] border-b border-white/[0.08] flex items-center justify-between gap-4 text-xs text-zinc-200 shrink-0"
         >
           <div className="flex items-center gap-2">
             <Info className="w-4 h-4 text-sky-400 shrink-0" />
@@ -1047,7 +1222,7 @@ export default function App() {
             type="button"
             onClick={() => setInfoBanner(null)}
             aria-label="Dismiss notice"
-            className="p-1 text-sky-300 hover:text-white cursor-pointer"
+            className="p-1 text-zinc-400 hover:text-white cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -1134,7 +1309,7 @@ export default function App() {
               input?.click();
             }}
           />
-        ) : (
+        ) : workspaceMode === 'remotion' ? (
           <RemotionStage
             leftOpen={leftSidebarOpen}
             rightOpen={rightSidebarOpen}
@@ -1163,39 +1338,75 @@ export default function App() {
             mp4Progress={mp4Progress}
             mp4Phase={mp4Phase}
           />
+        ) : (
+          <ImageToCodeWorkspace
+            leftOpen={leftSidebarOpen}
+            onToggleLeft={() => setLeftSidebarOpen((v) => !v)}
+            sourceAsset={sourceAsset}
+            layers={layers}
+            selectedLayerId={selectedLayerId}
+            onSelectLayer={setSelectedLayerId}
+            codeSpec={codeSpec}
+            generatedCode={generatedLocalCode}
+            aiGeneratedCode={aiGeneratedCode}
+            onClearAiCode={() => setAiGeneratedCode(null)}
+            theme={codeTheme}
+            onThemeChange={(t) => {
+              setCodeTheme(t);
+              setAiGeneratedCode(null);
+            }}
+            outputFormat={codeFormat}
+            onFormatChange={(fmt) => {
+              setCodeFormat(fmt);
+              setAiGeneratedCode(null);
+            }}
+            aiEnabled={aiEnabled}
+            isGeneratingAiCode={isGeneratingAiCode}
+            onGenerateAiCode={() => void handleGenerateAiCode()}
+            onStopAi={handleStopAi}
+            onUploadClick={() => {
+              const input = document.querySelector<HTMLInputElement>(
+                'input[type="file"]'
+              );
+              input?.click();
+            }}
+          />
         )}
 
-        <LayerInspector
-          isOpen={rightSidebarOpen}
-          onClose={() => setRightSidebarOpen(false)}
-          aiEnabled={aiEnabled}
-          layer={selectedLayer}
-          onUpdateLayerMeta={(id, patch) =>
-            setLayers((prev) =>
-              prev.map((l) => (l.id === id ? { ...l, ...patch } : l))
-            )
-          }
-          onUpdateCleanup={handleUpdateCleanup}
-          onUpdateMotion={(id, patch) =>
-            setLayers((prev) =>
-              prev.map((l) =>
-                l.id === id ? { ...l, motion: { ...l.motion, ...patch } } : l
+        {workspaceMode !== 'code' && (
+          <LayerInspector
+            isOpen={rightSidebarOpen}
+            onClose={() => setRightSidebarOpen(false)}
+            workspaceMode={workspaceMode}
+            aiEnabled={aiEnabled}
+            layer={selectedLayer}
+            onUpdateLayerMeta={(id, patch) =>
+              setLayers((prev) =>
+                prev.map((l) => (l.id === id ? { ...l, ...patch } : l))
               )
-            )
-          }
-          onAiRefineLayer={(id) => void handleAiRefineLayer(id)}
-          onStopAi={handleStopAi}
-          onDownloadLayerPng={(layer) => {
-            if (!layer.previewDataUrl) return;
-            const idx = layers.findIndex((l) => l.id === layer.id);
-            downloadDataUrl(
-              layer.previewDataUrl,
-              sanitizeLayerFilename(layer.name, Math.max(0, idx))
-            );
-          }}
-          isRefining={isRefining}
-          refinementNote={refinementNote}
-        />
+            }
+            onUpdateCleanup={handleUpdateCleanup}
+            onUpdateMotion={(id, patch) =>
+              setLayers((prev) =>
+                prev.map((l) =>
+                  l.id === id ? { ...l, motion: { ...l.motion, ...patch } } : l
+                )
+              )
+            }
+            onAiRefineLayer={(id) => void handleAiRefineLayer(id)}
+            onStopAi={handleStopAi}
+            onDownloadLayerPng={(layer) => {
+              if (!layer.previewDataUrl) return;
+              const idx = layers.findIndex((l) => l.id === layer.id);
+              downloadDataUrl(
+                layer.previewDataUrl,
+                sanitizeLayerFilename(layer.name, Math.max(0, idx))
+              );
+            }}
+            isRefining={isRefining}
+            refinementNote={refinementNote}
+          />
+        )}
       </main>
 
       <ExportModal

@@ -1,8 +1,10 @@
 import JSZip from 'jszip';
 import type {
   CleanupOptions,
+  CodeSceneSpec,
   CompositionConfig,
   ExtractedLayer,
+  MotionStyleTheme,
   NormalizedBox,
   PixelBox,
 } from '../types/layers';
@@ -12,6 +14,7 @@ import {
   scanConnectedComponents,
   smartSelectAtPoint,
 } from './segmentation';
+import { analyzeLayersToCodeSpec } from './imageToCode';
 import { generateRemotionCode, sanitizeLayerFilename } from './remotionCodegen';
 
 export interface LoadedSourceCanvas {
@@ -189,3 +192,22 @@ export async function exportRemotionZipBundle(
   downloadDataUrl(blobUrl, `${projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-remotion-pack.zip`);
   setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
 }
+
+export function analyzeSourceToCodeSpec(
+  source: LoadedSourceCanvas,
+  layers: ExtractedLayer[],
+  config: CompositionConfig,
+  theme: MotionStyleTheme = 'clean-ui'
+): CodeSceneSpec {
+  return analyzeLayersToCodeSpec(
+    {
+      data: source.imageData.data,
+      width: source.width,
+      height: source.height,
+    },
+    layers,
+    config,
+    theme
+  );
+}
+
