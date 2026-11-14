@@ -117,10 +117,11 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
       outputFormat === 'react-tailwind'
         ? 'ConvertedGraphicView.tsx'
         : 'ConvertedImageScene.tsx';
+    link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setTimeout(() => link.remove(), 250);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   if (!sourceAsset) {

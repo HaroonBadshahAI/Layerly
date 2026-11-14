@@ -282,7 +282,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             <input
               id="tolerance-slider"
               type="range"
-              min={10}
+              min={0}
               max={110}
               value={layer.cleanup.tolerance}
               onChange={(e) =>

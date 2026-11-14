@@ -224,10 +224,62 @@ export function classifyGeometry(
   return { shape: 'organic', category: 'object', area, circularity, fillRatio };
 }
 
+function computeSobelEdgeMap(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint16Array {
+  const total = width * height;
+  const edgeMag = new Uint16Array(total);
+  if (width < 3 || height < 3) return edgeMag;
+
+  const luma = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    const p = i * 4;
+    luma[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+  }
+
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const pos = row + x;
+      const tl = pos - width - 1;
+      const tc = pos - width;
+      const tr = pos - width + 1;
+      const ml = pos - 1;
+      const mr = pos + 1;
+      const bl = pos + width - 1;
+      const bc = pos + width;
+      const br = pos + width + 1;
+
+      const gxL = -luma[tl] + luma[tr] - 2 * luma[ml] + 2 * luma[mr] - luma[bl] + luma[br];
+      const gyL = -luma[tl] - 2 * luma[tc] - luma[tr] + luma[bl] + 2 * luma[bc] + luma[br];
+      const lumEdge = Math.abs(gxL) + Math.abs(gyL);
+
+      let maxChanEdge = 0;
+      for (let c = 0; c < 3; c++) {
+        const gxC =
+          -rgba[tl * 4 + c] + rgba[tr * 4 + c] -
+          2 * rgba[ml * 4 + c] + 2 * rgba[mr * 4 + c] -
+          rgba[bl * 4 + c] + rgba[br * 4 + c];
+        const gyC =
+          -rgba[tl * 4 + c] - 2 * rgba[tc * 4 + c] - rgba[tr * 4 + c] +
+          rgba[bl * 4 + c] + 2 * rgba[bc * 4 + c] + rgba[br * 4 + c];
+        const mag = Math.abs(gxC) + Math.abs(gyC);
+        if (mag > maxChanEdge) maxChanEdge = mag;
+      }
+
+      edgeMag[pos] = Math.max(lumEdge, Math.round(maxChanEdge * 0.85));
+    }
+  }
+
+  return edgeMag;
+}
+
 /**
  * Generates an alpha-cleaned RGBA copy of a cropped region.
- * Preserves multi-color objects (people, airplanes, illustrations) by removing only exterior backdrop,
- * while still supporting container-enclosed UI element isolation when cropping buttons/pills inside cards.
+ * Uses edge-stopped exterior backdrop flooding and guaranteed interior fill so objects keep
+ * 100% solid interiors (zero missing areas) and smooth anti-aliased edges.
  */
 export function applyTransparentCleanup(
   sourceData: Uint8ClampedArray,
@@ -237,7 +289,7 @@ export function applyTransparentCleanup(
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(sourceData);
   const total = width * height;
-  if (total === 0) return out;
+  if (total === 0 || options.tolerance <= 0) return out;
 
   const tolSq = options.tolerance * options.tolerance * 3;
   const localPerimeterBg = estimateBackgroundColor(sourceData, width, height);
@@ -245,9 +297,6 @@ export function applyTransparentCleanup(
     ? localPerimeterBg
     : options.bgColor ?? localPerimeterBg;
 
-  // Determine how much of the crop perimeter already matches the outer canvas background.
-  // If the crop perimeter is already mostly canvas background, perimeter flood-fill cleanly preserves
-  // every color inside a multi-color object (airplane, person, product).
   let perimeterSamples = 0;
   let perimeterMatchesCanvasBg = 0;
   const checkPerim = (x: number, y: number) => {
@@ -265,7 +314,7 @@ export function applyTransparentCleanup(
         bg[0],
         bg[1],
         bg[2]
-      ) <= tolSq * 1.1
+      ) <= Math.max(192, tolSq * 1.1)
     ) {
       perimeterMatchesCanvasBg++;
     }
@@ -283,7 +332,14 @@ export function applyTransparentCleanup(
   const perimeterIsCanvasBg =
     perimeterSamples > 0 && perimeterMatchesCanvasBg / perimeterSamples >= 0.48;
 
-  // Path A: Seed-based isolation ONLY for single-color enclosed UI controls cropped from inside a contrasting card
+  const cropEdgeMag = computeSobelEdgeMap(sourceData, width, height);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  // Path A: Edge-bounded exterior backdrop removal for UI elements/sub-objects cropped inside a card
+  // Strips ONLY the surrounding card backdrop from the crop perimeter while keeping 100% of the
+  // interior object (gradients, icons, text, progress fills) completely solid.
   if (
     !options.preserveMultiColorObject &&
     !perimeterIsCanvasBg &&
@@ -300,23 +356,114 @@ export function applyTransparentCleanup(
     const sg = sourceData[sIdx + 1];
     const sb = sourceData[sIdx + 2];
 
-    const seedVsBgSq = colorDistanceSq(sr, sg, sb, bg[0], bg[1], bg[2]);
-    if (seedVsBgSq > tolSq * 0.5) {
-      const regionMask = new Uint8Array(total);
-      const queue = new Int32Array(total);
-      let head = 0;
-      let tail = 0;
+    const seedVsLocalBgSq = colorDistanceSq(
+      sr,
+      sg,
+      sb,
+      localPerimeterBg[0],
+      localPerimeterBg[1],
+      localPerimeterBg[2]
+    );
 
-      const startPos = sy * width + sx;
-      regionMask[startPos] = 1;
-      queue[tail++] = startPos;
+    if (seedVsLocalBgSq >= 48) {
+      const extTolSq = Math.min(
+        Math.max(192, tolSq * 1.1),
+        Math.max(72, seedVsLocalBgSq * 0.52)
+      );
+      const stepTolSq = Math.max(140, extTolSq * 0.6);
+      const canvasBgTolSq = Math.min(256, tolSq * 0.5);
 
-      const regionTolSq = Math.max(900, options.tolerance * options.tolerance * 3.6);
+      const extMask = new Uint8Array(total);
+      head = 0;
+      tail = 0;
+
+      const isBackdropPixel = (pos: number, refR: number, refG: number, refB: number): boolean => {
+        const idx = pos * 4;
+        if (sourceData[idx + 3] < 16) return true;
+        const r = sourceData[idx];
+        const g = sourceData[idx + 1];
+        const b = sourceData[idx + 2];
+
+        const distLocal = colorDistanceSq(
+          r,
+          g,
+          b,
+          localPerimeterBg[0],
+          localPerimeterBg[1],
+          localPerimeterBg[2]
+        );
+        const distCanvasBg = colorDistanceSq(r, g, b, bg[0], bg[1], bg[2]);
+        const distSeed = colorDistanceSq(r, g, b, sr, sg, sb);
+
+        // Stop before touching foreground seed color range
+        if (distSeed < Math.min(distLocal, distCanvasBg) * 0.85) return false;
+        // Stop on crisp object boundaries unless strictly identical to perimeter backdrop
+        if (cropEdgeMag[pos] > 32 && distLocal > 48 && distCanvasBg > 48) return false;
+
+        const stepDist = colorDistanceSq(r, g, b, refR, refG, refB);
+        if (stepDist > stepTolSq && distLocal > 48) return false;
+
+        return distLocal <= extTolSq || distCanvasBg <= canvasBgTolSq;
+      };
+
+      const trySeedExt = (pos: number) => {
+        if (extMask[pos] === 1) return;
+        const idx = pos * 4;
+        if (sourceData[idx + 3] < 16) {
+          extMask[pos] = 1;
+          queue[tail++] = pos;
+          return;
+        }
+        const distLocal = colorDistanceSq(
+          sourceData[idx],
+          sourceData[idx + 1],
+          sourceData[idx + 2],
+          localPerimeterBg[0],
+          localPerimeterBg[1],
+          localPerimeterBg[2]
+        );
+        const distCanvasBg = colorDistanceSq(
+          sourceData[idx],
+          sourceData[idx + 1],
+          sourceData[idx + 2],
+          bg[0],
+          bg[1],
+          bg[2]
+        );
+        const distSeed = colorDistanceSq(
+          sourceData[idx],
+          sourceData[idx + 1],
+          sourceData[idx + 2],
+          sr,
+          sg,
+          sb
+        );
+        if (
+          distSeed > Math.min(distLocal, distCanvasBg) * 1.1 &&
+          (distLocal <= extTolSq || distCanvasBg <= canvasBgTolSq)
+        ) {
+          extMask[pos] = 1;
+          queue[tail++] = pos;
+        }
+      };
+
+      for (let x = 0; x < width; x++) {
+        trySeedExt(x);
+        trySeedExt((height - 1) * width + x);
+      }
+      for (let y = 0; y < height; y++) {
+        trySeedExt(y * width);
+        trySeedExt(y * width + (width - 1));
+      }
 
       while (head < tail) {
         const pos = queue[head++];
         const px = pos % width;
         const py = (pos / width) | 0;
+        const cIdx = pos * 4;
+        const cr = sourceData[cIdx];
+        const cg = sourceData[cIdx + 1];
+        const cb = sourceData[cIdx + 2];
 
         const neighbors = [
           px > 0 ? pos - 1 : -1,
@@ -324,92 +471,79 @@ export function applyTransparentCleanup(
           py > 0 ? pos - width : -1,
           py < height - 1 ? pos + width : -1,
         ];
-
         for (let i = 0; i < 4; i++) {
           const nPos = neighbors[i];
-          if (nPos < 0 || regionMask[nPos] === 1) continue;
-          const nIdx = nPos * 4;
-          if (sourceData[nIdx + 3] < 16) continue;
-          const dist = colorDistanceSq(
-            sourceData[nIdx],
-            sourceData[nIdx + 1],
-            sourceData[nIdx + 2],
-            sr,
-            sg,
-            sb
-          );
-          if (dist <= regionTolSq) {
-            regionMask[nPos] = 1;
+          if (nPos >= 0 && extMask[nPos] === 0 && isBackdropPixel(nPos, cr, cg, cb)) {
+            extMask[nPos] = 1;
             queue[tail++] = nPos;
           }
         }
       }
 
-      const exteriorMask = new Uint8Array(total);
-      if (options.preserveEnclosedChildren) {
-        head = 0;
-        tail = 0;
-        const tryPushExt = (pos: number) => {
-          if (exteriorMask[pos] === 0 && regionMask[pos] === 0) {
-            exteriorMask[pos] = 1;
-            queue[tail++] = pos;
-          }
-        };
-        for (let x = 0; x < width; x++) {
-          tryPushExt(x);
-          tryPushExt((height - 1) * width + x);
-        }
-        for (let y = 0; y < height; y++) {
-          tryPushExt(y * width);
-          tryPushExt(y * width + (width - 1));
-        }
-        while (head < tail) {
-          const pos = queue[head++];
-          const px = pos % width;
-          const py = (pos / width) | 0;
-          if (px > 0) tryPushExt(pos - 1);
-          if (px < width - 1) tryPushExt(pos + 1);
-          if (py > 0) tryPushExt(pos - width);
-          if (py < height - 1) tryPushExt(pos + width);
-        }
+      // Smooth 1px isolated mask pinholes/fringes
+      cleanBinaryMaskSpecks(extMask, width, height);
 
-        let regionCount = 0;
-        for (let i = 0; i < total; i++) if (regionMask[i] === 1) regionCount++;
-        if (regionCount > total * 0.04) {
+      let fgCount = 0;
+      let extCount = 0;
+      for (let i = 0; i < total; i++) {
+        if (extMask[i] === 1) extCount++;
+        else fgCount++;
+      }
+
+      if (extCount > 0 && fgCount > total * 0.04) {
+        if (!options.preserveEnclosedChildren) {
+          // Optional: if user turned off Preserve Enclosed Icons/Text, strip interior backdrop-like pixels
           for (let i = 0; i < total; i++) {
-            if (exteriorMask[i] === 1) {
-              out[i * 4 + 3] = 0;
+            if (extMask[i] === 0) {
+              const idx = i * 4;
+              const d = colorDistanceSq(
+                sourceData[idx],
+                sourceData[idx + 1],
+                sourceData[idx + 2],
+                localPerimeterBg[0],
+                localPerimeterBg[1],
+                localPerimeterBg[2]
+              );
+              if (d <= extTolSq * 0.65) extMask[i] = 1;
             }
           }
-          if (options.edgeFeather > 0) {
-            featherAlphaMask(out, width, height, options.edgeFeather);
-          }
-          if (options.defringe) {
-            defringeEdges(out, width, height, bg);
-          }
-          return out;
         }
+
+        for (let i = 0; i < total; i++) {
+          if (extMask[i] === 1) {
+            out[i * 4 + 3] = 0;
+          }
+        }
+        if (options.edgeFeather > 0) {
+          featherAlphaMask(out, width, height, options.edgeFeather);
+        }
+        if (options.defringe) {
+          defringeEdges(out, width, height, localPerimeterBg);
+        }
+        return out;
       }
     }
   }
 
-  // Path B: Perimeter Flood-Fill Background Removal + Optional Interior Hole Punch
-  // When preserving multi-color objects (e.g. off-white fuselage on pure-white canvas),
-  // measure perimeter backdrop spread and compute a Sobel edge barrier so foreground parts are not eroded.
+  // Path B: Edge-Aware Perimeter Flood-Fill Background Removal + Guaranteed Solid Interior
   let effectiveTol = options.tolerance;
   const preserveObj = Boolean(options.preserveMultiColorObject && !options.useLocalCropBg);
-  if (preserveObj) {
+  if (preserveObj || !options.useLocalCropBg) {
     const pDists: number[] = [];
+    const clusterCutoff = Math.max(22, Math.round(options.tolerance * 0.72));
     const sampleP = (x: number, y: number) => {
       const idx = (y * width + x) * 4;
       if (sourceData[idx + 3] < 20) return;
-      pDists.push(
-        Math.max(
-          Math.abs(sourceData[idx] - bg[0]),
-          Math.abs(sourceData[idx + 1] - bg[1]),
-          Math.abs(sourceData[idx + 2] - bg[2])
-        )
+      const d = Math.max(
+        Math.abs(sourceData[idx] - bg[0]),
+        Math.abs(sourceData[idx + 1] - bg[1]),
+        Math.abs(sourceData[idx + 2] - bg[2])
       );
+      // Only measure noise spread within pixels belonging to the background color cluster
+      // (prevents foreground objects touching the crop edge from inflating p90!)
+      if (d <= clusterCutoff) {
+        pDists.push(d);
+      }
     };
     const sxStep = Math.max(1, Math.floor(width / 32));
     const syStep = Math.max(1, Math.floor(height / 32));
@@ -423,61 +557,48 @@ export function applyTransparentCleanup(
     }
     pDists.sort((a, b) => a - b);
     const p90 = pDists.length > 0 ? pDists[Math.floor(pDists.length * 0.9)] : 0;
-    if (options.tolerance <= 45) {
-      const cap = p90 <= 4 ? Math.max(5, Math.round(p90 + 3)) : Math.max(8, Math.round(p90 + 8));
+    if (preserveObj && options.tolerance <= 50) {
+      const cap = p90 <= 4 ? Math.max(6, Math.round(p90 + 4)) : Math.max(8, Math.round(p90 + 7));
       effectiveTol = Math.min(options.tolerance, cap);
     }
   }
 
   const effectiveTolSq = effectiveTol * effectiveTol * 3;
-  const strictSeedTolSq = 3 * 3 * 3;
-
-  let cropEdgeMag: Uint16Array | null = null;
-  if (preserveObj && width > 2 && height > 2) {
-    cropEdgeMag = new Uint16Array(total);
-    const lumaAt = (px: number, py: number) => {
-      const i = (py * width + px) * 4;
-      return (sourceData[i] * 77 + sourceData[i + 1] * 150 + sourceData[i + 2] * 29) >> 8;
-    };
-    for (let y = 1; y < height - 1; y++) {
-      for (let x = 1; x < width - 1; x++) {
-        const gx =
-          -lumaAt(x - 1, y - 1) + lumaAt(x + 1, y - 1) -
-          2 * lumaAt(x - 1, y) + 2 * lumaAt(x + 1, y) -
-          lumaAt(x - 1, y + 1) + lumaAt(x + 1, y + 1);
-        const gy =
-          -lumaAt(x - 1, y - 1) - 2 * lumaAt(x, y - 1) - lumaAt(x + 1, y - 1) +
-          lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1);
-        cropEdgeMag[y * width + x] = Math.abs(gx) + Math.abs(gy);
-      }
-    }
-  }
+  const gradTolSq = Math.min(options.tolerance, 28) * Math.min(options.tolerance, 28) * 3;
+  const strictSeedTolSq = preserveObj ? 3 * 3 * 3 : 4 * 4 * 3;
+  const stepJumpTolSq = Math.max(160, Math.min(360, Math.round(effectiveTolSq * 0.65)));
+  const gradStepTolSq = 4 * 4 * 3;
 
   const bgMask = new Uint8Array(total);
-  const queue = new Int32Array(total);
-  let head = 0;
-  let tail = 0;
+  head = 0;
+  tail = 0;
 
-  const isBgLike = (pos: number, customTolSq: number): boolean => {
+  const isBgLike = (pos: number, customTolSq: number, prevR?: number, prevG?: number, prevB?: number): boolean => {
     const idx = pos * 4;
     if (sourceData[idx + 3] < 16) return true;
-    const dist = colorDistanceSq(
-      sourceData[idx],
-      sourceData[idx + 1],
-      sourceData[idx + 2],
-      bg[0],
-      bg[1],
-      bg[2]
-    );
-    if (preserveObj) {
-      if (dist <= strictSeedTolSq) return true;
-      if (cropEdgeMag && cropEdgeMag[pos] > 36) return false;
+    const r = sourceData[idx];
+    const g = sourceData[idx + 1];
+    const b = sourceData[idx + 2];
+    const dist = colorDistanceSq(r, g, b, bg[0], bg[1], bg[2]);
+    if (dist <= strictSeedTolSq) return true;
+    if (cropEdgeMag[pos] >= (preserveObj ? 20 : 36)) return false;
+    if (typeof prevR === 'number' && typeof prevG === 'number' && typeof prevB === 'number') {
+      const stepDist = colorDistanceSq(r, g, b, prevR, prevG, prevB);
+      if (stepDist > stepJumpTolSq && dist > 36) {
+        return false;
+      }
+      if (dist <= customTolSq) return true;
+      // Follow smooth, edge-free studio gradients when stepping gently across low-gradient pixels
+      if (preserveObj && cropEdgeMag[pos] < 14 && stepDist <= gradStepTolSq && dist <= gradTolSq) {
+        return true;
+      }
+      return false;
     }
     return dist <= customTolSq;
   };
 
-  const pushSeed = (pos: number) => {
-    if (bgMask[pos] === 0 && isBgLike(pos, effectiveTolSq)) {
+  const pushSeed = (pos: number, prevR?: number, prevG?: number, prevB?: number) => {
+    if (bgMask[pos] === 0 && isBgLike(pos, effectiveTolSq, prevR, prevG, prevB)) {
       bgMask[pos] = 1;
       queue[tail++] = pos;
     }
@@ -496,12 +617,18 @@ export function applyTransparentCleanup(
     const pos = queue[head++];
     const px = pos % width;
     const py = (pos / width) | 0;
+    const idx = pos * 4;
+    const cr = sourceData[idx];
+    const cg = sourceData[idx + 1];
+    const cb = sourceData[idx + 2];
 
-    if (px > 0) pushSeed(pos - 1);
-    if (px < width - 1) pushSeed(pos + 1);
-    if (py > 0) pushSeed(pos - width);
-    if (py < height - 1) pushSeed(pos + width);
+    if (px > 0) pushSeed(pos - 1, cr, cg, cb);
+    if (px < width - 1) pushSeed(pos + 1, cr, cg, cb);
+    if (py > 0) pushSeed(pos - width, cr, cg, cb);
+    if (py < height - 1) pushSeed(pos + width, cr, cg, cb);
   }
+
+  cleanBinaryMaskSpecks(bgMask, width, height);
 
   if (options.punchInteriorHoles) {
     const holeTolSq = effectiveTolSq * 0.65;
@@ -518,8 +645,7 @@ export function applyTransparentCleanup(
     }
   }
 
-  // If isolating a multi-color object with an anchor seedPoint (and not punching holes),
-  // keep the connected foreground component(s) touching seedPoint so unrelated floating corner text/icons are stripped cleanly.
+  // Strip ONLY small disconnected corner padding fragments while keeping all sizable/interior object parts
   if (
     options.preserveMultiColorObject &&
     !options.punchInteriorHoles &&
@@ -583,9 +709,44 @@ export function applyTransparentCleanup(
       }
 
       if (keptCount > total * 0.04) {
+        // Keep secondary interior components (e.g. non-touching parts inside object silhouette);
+        // only remove small fragments strictly sitting in outer 3px crop padding
+        const visitedOther = new Uint8Array(total);
         for (let i = 0; i < total; i++) {
-          if (fgMask[i] === 0) {
-            out[i * 4 + 3] = 0;
+          if (fgMask[i] === 1 || out[i * 4 + 3] < 16 || visitedOther[i] === 1) continue;
+          const comp: number[] = [];
+          let touchesBorder = false;
+          head = 0;
+          tail = 0;
+          visitedOther[i] = 1;
+          queue[tail++] = i;
+          while (head < tail) {
+            const p = queue[head++];
+            comp.push(p);
+            const px = p % width;
+            const py = (p / width) | 0;
+            if (px <= 2 || px >= width - 3 || py <= 2 || py >= height - 3) {
+              touchesBorder = true;
+            }
+            for (let dy = -1; dy <= 1; dy++) {
+              const ny = py + dy;
+              if (ny < 0 || ny >= height) continue;
+              for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dy === 0) continue;
+                const nx = px + dx;
+                if (nx < 0 || nx >= width) continue;
+                const np = ny * width + nx;
+                if (visitedOther[np] === 0 && fgMask[np] === 0 && out[np * 4 + 3] >= 16) {
+                  visitedOther[np] = 1;
+                  queue[tail++] = np;
+                }
+              }
+            }
+          }
+          if (touchesBorder && comp.length < keptCount * 0.14) {
+            for (const p of comp) {
+              out[p * 4 + 3] = 0;
+            }
           }
         }
       }
@@ -602,43 +763,107 @@ export function applyTransparentCleanup(
   return out;
 }
 
+/**
+ * Removes 1px isolated pinholes and 1px jagged background notches along edges.
+ */
+function cleanBinaryMaskSpecks(mask: Uint8Array, width: number, height: number): void {
+  if (width < 4 || height < 4) return;
+  const copy = new Uint8Array(mask);
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const pos = row + x;
+      const sum =
+        copy[pos - 1] +
+        copy[pos + 1] +
+        copy[pos - width] +
+        copy[pos + width];
+      if (copy[pos] === 0 && sum === 4) {
+        mask[pos] = 1;
+      } else if (copy[pos] === 1 && sum === 0) {
+        mask[pos] = 0;
+      }
+    }
+  }
+}
+
+/**
+ * Smooth Gaussian-weighted boundary anti-aliasing matte.
+ * Only softens the immediate contour transition so object interiors stay 100% solid (alpha = 255).
+ */
 function featherAlphaMask(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
   radius: number
 ): void {
-  const r = Math.min(3, Math.max(1, Math.round(radius)));
-  const alphaCopy = new Uint8ClampedArray(width * height);
-  for (let i = 0; i < alphaCopy.length; i++) {
-    alphaCopy[i] = rgba[i * 4 + 3];
+  const passes = Math.min(3, Math.max(1, Math.round(radius)));
+  const total = width * height;
+  if (width < 3 || height < 3) return;
+
+  const alphaSrc = new Uint8ClampedArray(total);
+  const alphaDst = new Uint8ClampedArray(total);
+  for (let i = 0; i < total; i++) {
+    alphaSrc[i] = rgba[i * 4 + 3];
+    alphaDst[i] = alphaSrc[i];
   }
 
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const a = alphaCopy[idx];
-      if (a === 0) continue;
-
-      let transparentNeighbors = 0;
-      let totalNeighbors = 0;
-      for (let dy = -r; dy <= r; dy++) {
-        const ny = y + dy;
-        if (ny < 0 || ny >= height) continue;
-        for (let dx = -r; dx <= r; dx++) {
-          const nx = x + dx;
-          if (nx < 0 || nx >= width) continue;
-          totalNeighbors++;
-          if (alphaCopy[ny * width + nx] === 0) {
-            transparentNeighbors++;
+  // Identify boundary pixels (next to an alpha transition) so interior stays strictly 255
+  const isEdgeBand = new Uint8Array(total);
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const pos = row + x;
+      const a = alphaSrc[pos];
+      if (a > 0) {
+        if (
+          alphaSrc[pos - 1] === 0 ||
+          alphaSrc[pos + 1] === 0 ||
+          alphaSrc[pos - width] === 0 ||
+          alphaSrc[pos + width] === 0
+        ) {
+          isEdgeBand[pos] = 1;
+          if (passes >= 2) {
+            isEdgeBand[pos - 1] = 1;
+            isEdgeBand[pos + 1] = 1;
+            isEdgeBand[pos - width] = 1;
+            isEdgeBand[pos + width] = 1;
           }
         }
       }
+    }
+  }
 
-      if (transparentNeighbors > 0) {
-        const ratio = 1 - transparentNeighbors / Math.max(1, totalNeighbors);
-        rgba[idx * 4 + 3] = Math.round(a * Math.min(1, ratio * 1.35));
+  for (let pass = 0; pass < passes; pass++) {
+    for (let y = 1; y < height - 1; y++) {
+      const row = y * width;
+      for (let x = 1; x < width - 1; x++) {
+        const pos = row + x;
+        if (isEdgeBand[pos] === 0) continue;
+        const a = alphaSrc[pos];
+        if (a === 0) continue;
+
+        const wSum =
+          alphaSrc[pos - width - 1] +
+          2 * alphaSrc[pos - width] +
+          alphaSrc[pos - width + 1] +
+          2 * alphaSrc[pos - 1] +
+          4 * a +
+          2 * alphaSrc[pos + 1] +
+          alphaSrc[pos + width - 1] +
+          2 * alphaSrc[pos + width] +
+          alphaSrc[pos + width + 1];
+
+        // Keep slight bias toward solid so thin strokes never vanish
+        alphaDst[pos] = Math.min(255, Math.round((wSum / 16) * 1.06));
       }
+    }
+    alphaSrc.set(alphaDst);
+  }
+
+  for (let i = 0; i < total; i++) {
+    if (rgba[i * 4 + 3] > 0) {
+      rgba[i * 4 + 3] = alphaSrc[i];
     }
   }
 }
@@ -653,11 +878,34 @@ function defringeEdges(
     for (let x = 1; x < width - 1; x++) {
       const idx = (y * width + x) * 4;
       const a = rgba[idx + 3];
-      if (a > 10 && a < 245) {
-        const alphaNorm = a / 255;
-        rgba[idx] = Math.min(255, Math.max(0, Math.round((rgba[idx] - bg[0] * (1 - alphaNorm)) / alphaNorm)));
-        rgba[idx + 1] = Math.min(255, Math.max(0, Math.round((rgba[idx + 1] - bg[1] * (1 - alphaNorm)) / alphaNorm)));
-        rgba[idx + 2] = Math.min(255, Math.max(0, Math.round((rgba[idx + 2] - bg[2] * (1 - alphaNorm)) / alphaNorm)));
+      if (a > 12 && a < 245) {
+        // Prefer pulling clean color from nearest fully-opaque interior neighbor to eliminate dark/white halos
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let count = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nIdx = ((y + dy) * width + (x + dx)) * 4;
+            if (rgba[nIdx + 3] >= 245) {
+              sumR += rgba[nIdx];
+              sumG += rgba[nIdx + 1];
+              sumB += rgba[nIdx + 2];
+              count++;
+            }
+          }
+        }
+        if (count > 0 && a < 180) {
+          rgba[idx] = Math.round(sumR / count);
+          rgba[idx + 1] = Math.round(sumG / count);
+          rgba[idx + 2] = Math.round(sumB / count);
+        } else {
+          const alphaNorm = a / 255;
+          rgba[idx] = Math.min(255, Math.max(0, Math.round((rgba[idx] - bg[0] * (1 - alphaNorm)) / alphaNorm)));
+          rgba[idx + 1] = Math.min(255, Math.max(0, Math.round((rgba[idx + 1] - bg[1] * (1 - alphaNorm)) / alphaNorm)));
+          rgba[idx + 2] = Math.min(255, Math.max(0, Math.round((rgba[idx + 2] - bg[2] * (1 - alphaNorm)) / alphaNorm)));
+        }
       }
     }
   }
@@ -700,7 +948,7 @@ function runObjectRagSegmentation(
   height: number,
   tolerance = 36
 ): RagSegmentationResult {
-  const MAX_WORK_DIM = 320;
+  const MAX_WORK_DIM = 400;
   const maxDim = Math.max(width, height);
   const downScale = maxDim > MAX_WORK_DIM ? MAX_WORK_DIM / maxDim : 1;
   const workW = Math.max(1, Math.round(width * downScale));
@@ -709,38 +957,60 @@ function runObjectRagSegmentation(
   const scaleY = height / workH;
   const workTotal = workW * workH;
 
-  // Build working RGBA buffer
+  // Build working RGBA buffer using 2x2 cell averaging when downsampling so thin edges are never skipped
   let workData: Uint8ClampedArray;
   if (workW === width && workH === height) {
     workData = data;
   } else {
     workData = new Uint8ClampedArray(workTotal * 4);
+    const useSubSampling = scaleX >= 1.5 || scaleY >= 1.5;
     for (let y = 0; y < workH; y++) {
-      const sy = Math.min(height - 1, Math.floor(y * scaleY));
+      const y0 = y * scaleY;
       for (let x = 0; x < workW; x++) {
-        const sx = Math.min(width - 1, Math.floor(x * scaleX));
-        const sIdx = (sy * width + sx) * 4;
+        const x0 = x * scaleX;
         const dIdx = (y * workW + x) * 4;
-        workData[dIdx] = data[sIdx];
-        workData[dIdx + 1] = data[sIdx + 1];
-        workData[dIdx + 2] = data[sIdx + 2];
-        workData[dIdx + 3] = data[sIdx + 3];
+        if (!useSubSampling) {
+          const sx = Math.min(width - 1, Math.floor(x0));
+          const sy = Math.min(height - 1, Math.floor(y0));
+          const sIdx = (sy * width + sx) * 4;
+          workData[dIdx] = data[sIdx];
+          workData[dIdx + 1] = data[sIdx + 1];
+          workData[dIdx + 2] = data[sIdx + 2];
+          workData[dIdx + 3] = data[sIdx + 3];
+        } else {
+          const sxA = Math.min(width - 1, Math.floor(x0 + scaleX * 0.25));
+          const sxB = Math.min(width - 1, Math.floor(x0 + scaleX * 0.75));
+          const syA = Math.min(height - 1, Math.floor(y0 + scaleY * 0.25));
+          const syB = Math.min(height - 1, Math.floor(y0 + scaleY * 0.75));
+          const i00 = (syA * width + sxA) * 4;
+          const i10 = (syA * width + sxB) * 4;
+          const i01 = (syB * width + sxA) * 4;
+          const i11 = (syB * width + sxB) * 4;
+          workData[dIdx] = (data[i00] + data[i10] + data[i01] + data[i11]) >> 2;
+          workData[dIdx + 1] = (data[i00 + 1] + data[i10 + 1] + data[i01 + 1] + data[i11 + 1]) >> 2;
+          workData[dIdx + 2] = (data[i00 + 2] + data[i10 + 2] + data[i01 + 2] + data[i11 + 2]) >> 2;
+          workData[dIdx + 3] = (data[i00 + 3] + data[i10 + 3] + data[i01 + 3] + data[i11 + 3]) >> 2;
+        }
       }
     }
   }
 
   const bg = estimateBackgroundColor(workData, workW, workH);
 
-  // Measure actual background color spread along the image perimeter so clean white/dark
-  // backdrops don't accidentally swallow light-grey or off-white parts of foreground objects
-  const borderDists: number[] = [];
+  // Measure background noise spread ONLY across perimeter pixels within the background cluster
+  // so foreground objects touching edges/corners cannot inflate strictBgTol and swallow white clothing.
+  const borderClusterDists: number[] = [];
   const sampleBorder = (x: number, y: number) => {
     const idx = (y * workW + x) * 4;
     if (workData[idx + 3] < 20) return;
-    const dr = Math.abs(workData[idx] - bg[0]);
-    const dg = Math.abs(workData[idx + 1] - bg[1]);
-    const db = Math.abs(workData[idx + 2] - bg[2]);
-    borderDists.push(Math.max(dr, dg, db));
+    const maxDiff = Math.max(
+      Math.abs(workData[idx] - bg[0]),
+      Math.abs(workData[idx + 1] - bg[1]),
+      Math.abs(workData[idx + 2] - bg[2])
+    );
+    if (maxDiff <= 22) {
+      borderClusterDists.push(maxDiff);
+    }
   };
   for (let x = 0; x < workW; x += 2) {
     sampleBorder(x, 0);
@@ -750,30 +1020,22 @@ function runObjectRagSegmentation(
     sampleBorder(0, y);
     sampleBorder(workW - 1, y);
   }
-  borderDists.sort((a, b) => a - b);
-  const p92Spread = borderDists.length > 0 ? borderDists[Math.floor(borderDists.length * 0.92)] : 0;
-  const strictBgTol = Math.min(tolerance, Math.max(10, Math.round(p92Spread + 10)));
+  borderClusterDists.sort((a, b) => a - b);
+  const p90Spread =
+    borderClusterDists.length > 0
+      ? borderClusterDists[Math.floor(borderClusterDists.length * 0.9)]
+      : 0;
+  const strictBgTol = Math.min(tolerance, Math.max(6, Math.round(p90Spread + 5)));
   const bgTolSq = strictBgTol * strictBgTol * 3;
-  const ultraStrictBgTolSq = 8 * 8 * 3;
+  const gradBgTol = Math.min(tolerance, Math.max(strictBgTol, 28));
+  const gradBgTolSq = gradBgTol * gradBgTol * 3;
+  const ultraStrictBgTolSq = 3 * 3 * 3;
+  const bgStepTolSq = 12 * 12 * 3;
+  const gradStepTolSq = 4 * 4 * 3;
 
-  // Compute Sobel gradient magnitude on working grid to prevent background flood from leaking across crisp object edges
-  const edgeMag = new Uint16Array(workTotal);
-  const lum = (px: number, py: number) => {
-    const i = (py * workW + px) * 4;
-    return (workData[i] * 77 + workData[i + 1] * 150 + workData[i + 2] * 29) >> 8;
-  };
-  for (let y = 1; y < workH - 1; y++) {
-    for (let x = 1; x < workW - 1; x++) {
-      const gx =
-        -lum(x - 1, y - 1) + lum(x + 1, y - 1) -
-        2 * lum(x - 1, y) + 2 * lum(x + 1, y) -
-        lum(x - 1, y + 1) + lum(x + 1, y + 1);
-      const gy =
-        -lum(x - 1, y - 1) - 2 * lum(x, y - 1) - lum(x + 1, y - 1) +
-        lum(x - 1, y + 1) + 2 * lum(x, y + 1) + lum(x + 1, y + 1);
-      edgeMag[y * workW + x] = Math.abs(gx) + Math.abs(gy);
-    }
-  }
+  // Compute multi-channel Sobel gradient magnitude on working grid to block background flood AND
+  // separate same-tone / dark-on-dark UI elements (e.g. dark button inside black card) by edges.
+  const edgeMag = computeSobelEdgeMap(workData, workW, workH);
 
   // 1. Flood-fill exterior canvas backdrop from all 4 image edges
   const bgMask = new Uint8Array(workTotal);
@@ -781,24 +1043,32 @@ function runObjectRagSegmentation(
   let head = 0;
   let tail = 0;
 
-  const isWorkBg = (pos: number) => {
+  const isWorkBg = (pos: number, prevR?: number, prevG?: number, prevB?: number) => {
     const idx = pos * 4;
     if (workData[idx + 3] < 20) return true;
-    const dist = colorDistanceSq(
-      workData[idx],
-      workData[idx + 1],
-      workData[idx + 2],
-      bg[0],
-      bg[1],
-      bg[2]
-    );
+    const r = workData[idx];
+    const g = workData[idx + 1];
+    const b = workData[idx + 2];
+    const dist = colorDistanceSq(r, g, b, bg[0], bg[1], bg[2]);
     if (dist <= ultraStrictBgTolSq) return true;
-    if (edgeMag[pos] > 90) return false;
+    if (edgeMag[pos] >= 22) return false;
+    if (typeof prevR === 'number' && typeof prevG === 'number' && typeof prevB === 'number') {
+      const stepDist = colorDistanceSq(r, g, b, prevR, prevG, prevB);
+      if (stepDist > bgStepTolSq && dist > 6 * 6 * 3) {
+        return false;
+      }
+      if (dist <= bgTolSq) return true;
+      // Follow smooth, edge-free studio/ambient background gradients without crossing object contours
+      if (edgeMag[pos] < 14 && stepDist <= gradStepTolSq && dist <= gradBgTolSq) {
+        return true;
+      }
+      return false;
+    }
     return dist <= bgTolSq;
   };
 
-  const pushBg = (pos: number) => {
-    if (bgMask[pos] === 0 && isWorkBg(pos)) {
+  const pushBg = (pos: number, prevR?: number, prevG?: number, prevB?: number) => {
+    if (bgMask[pos] === 0 && isWorkBg(pos, prevR, prevG, prevB)) {
       bgMask[pos] = 1;
       queue[tail++] = pos;
     }
@@ -817,100 +1087,181 @@ function runObjectRagSegmentation(
     const pos = queue[head++];
     const px = pos % workW;
     const py = (pos / workW) | 0;
-    if (px > 0) pushBg(pos - 1);
-    if (px < workW - 1) pushBg(pos + 1);
-    if (py > 0) pushBg(pos - workW);
-    if (py < workH - 1) pushBg(pos + workW);
+    const idx = pos * 4;
+    const cr = workData[idx];
+    const cg = workData[idx + 1];
+    const cb = workData[idx + 2];
+    if (px > 0) pushBg(pos - 1, cr, cg, cb);
+    if (px < workW - 1) pushBg(pos + 1, cr, cg, cb);
+    if (py > 0) pushBg(pos - workW, cr, cg, cb);
+    if (py < workH - 1) pushBg(pos + workW, cr, cg, cb);
   }
 
-  // 2. Partition foreground pixels into color-coherent leaf regions (superpixels)
+  // 2. Partition foreground pixels into tight edge-bounded superpixels (watershed-style region growing)
+  // Keeping superpixels crisp prevents adjacent dark objects (trousers/table/laptop/dark cards) from bleeding
+  // into a single leaf before Pass 2 geometric & contact barriers evaluate them.
   const leafMap = new Int32Array(workTotal).fill(-1);
   const leafStats: LeafRegionStats[] = [];
-  const leafTol = Math.max(22, Math.round(tolerance * 0.72));
+  const leafTol = Math.min(18, Math.max(12, Math.round(tolerance * 0.42)));
   const leafTolSq = leafTol * leafTol * 3;
-  const stepTolSq = Math.max(480, leafTolSq * 0.65);
+  const stepTolSq = 9 * 9 * 3;
+  const EDGE_BARRIER = 20;
 
+  const growLeafFrom = (startPos: number, respectEdgeBarrier: boolean) => {
+    const sx = startPos % workW;
+    const sy = (startPos / workW) | 0;
+    const id = leafStats.length;
+    const sIdx = startPos * 4;
+    const sr = workData[sIdx];
+    const sg = workData[sIdx + 1];
+    const sb = workData[sIdx + 2];
+
+    leafMap[startPos] = id;
+    head = 0;
+    tail = 0;
+    queue[tail++] = startPos;
+
+    let area = 0;
+    let minX = sx;
+    let maxX = sx;
+    let minY = sy;
+    let maxY = sy;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+
+    while (head < tail) {
+      const pos = queue[head++];
+      const px = pos % workW;
+      const py = (pos / workW) | 0;
+      const idx = pos * 4;
+
+      area++;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+      sumR += workData[idx];
+      sumG += workData[idx + 1];
+      sumB += workData[idx + 2];
+
+      const curR = workData[idx];
+      const curG = workData[idx + 1];
+      const curB = workData[idx + 2];
+
+      const neighbors = [
+        px > 0 ? pos - 1 : -1,
+        px < workW - 1 ? pos + 1 : -1,
+        py > 0 ? pos - workW : -1,
+        py < workH - 1 ? pos + workW : -1,
+      ];
+
+      for (let i = 0; i < 4; i++) {
+        const nPos = neighbors[i];
+        if (nPos < 0 || bgMask[nPos] === 1 || leafMap[nPos] !== -1) continue;
+        if (respectEdgeBarrier && edgeMag[nPos] >= EDGE_BARRIER) continue;
+        const nIdx = nPos * 4;
+        const nr = workData[nIdx];
+        const ng = workData[nIdx + 1];
+        const nb = workData[nIdx + 2];
+        if (
+          colorDistanceSq(nr, ng, nb, sr, sg, sb) <= leafTolSq &&
+          colorDistanceSq(nr, ng, nb, curR, curG, curB) <= stepTolSq
+        ) {
+          leafMap[nPos] = id;
+          queue[tail++] = nPos;
+        }
+      }
+    }
+
+    leafStats.push({
+      id,
+      area,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      perimeter: 0,
+      bgContact: 0,
+      sumR,
+      sumG,
+      sumB,
+    });
+  };
+
+  // Pass 2a: Flood smooth interior regions bounded by Sobel edges
   for (let y = 0; y < workH; y++) {
     for (let x = 0; x < workW; x++) {
       const startPos = y * workW + x;
       if (bgMask[startPos] === 1 || leafMap[startPos] !== -1) continue;
+      if (edgeMag[startPos] >= EDGE_BARRIER) continue;
+      growLeafFrom(startPos, true);
+    }
+  }
 
-      const id = leafStats.length;
-      const sIdx = startPos * 4;
-      const sr = workData[sIdx];
-      const sg = workData[sIdx + 1];
-      const sb = workData[sIdx + 2];
-
-      leafMap[startPos] = id;
-      head = 0;
-      tail = 0;
-      queue[tail++] = startPos;
-
-      let area = 0;
-      let minX = x;
-      let maxX = x;
-      let minY = y;
-      let maxY = y;
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-
-      while (head < tail) {
-        const pos = queue[head++];
-        const px = pos % workW;
-        const py = (pos / workW) | 0;
+  // Pass 2b: Watershed snap 1-2px edge ridge pixels into their closest-color adjacent superpixel
+  for (let snapPass = 0; snapPass < 2; snapPass++) {
+    const pending: Array<{ pos: number; targetId: number }> = [];
+    for (let y = 0; y < workH; y++) {
+      for (let x = 0; x < workW; x++) {
+        const pos = y * workW + x;
+        if (bgMask[pos] === 1 || leafMap[pos] !== -1) continue;
         const idx = pos * 4;
+        const r = workData[idx];
+        const g = workData[idx + 1];
+        const b = workData[idx + 2];
 
-        area++;
-        if (px < minX) minX = px;
-        if (px > maxX) maxX = px;
-        if (py < minY) minY = py;
-        if (py > maxY) maxY = py;
-        sumR += workData[idx];
-        sumG += workData[idx + 1];
-        sumB += workData[idx + 2];
-
-        const curR = workData[idx];
-        const curG = workData[idx + 1];
-        const curB = workData[idx + 2];
-
-        const neighbors = [
-          px > 0 ? pos - 1 : -1,
-          px < workW - 1 ? pos + 1 : -1,
-          py > 0 ? pos - workW : -1,
-          py < workH - 1 ? pos + workW : -1,
+        let bestId = -1;
+        let bestDist = Infinity;
+        const ns = [
+          x > 0 ? pos - 1 : -1,
+          x < workW - 1 ? pos + 1 : -1,
+          y > 0 ? pos - workW : -1,
+          y < workH - 1 ? pos + workW : -1,
         ];
-
         for (let i = 0; i < 4; i++) {
-          const nPos = neighbors[i];
-          if (nPos < 0 || bgMask[nPos] === 1 || leafMap[nPos] !== -1) continue;
-          const nIdx = nPos * 4;
-          const nr = workData[nIdx];
-          const ng = workData[nIdx + 1];
-          const nb = workData[nIdx + 2];
-          if (
-            colorDistanceSq(nr, ng, nb, sr, sg, sb) <= leafTolSq &&
-            colorDistanceSq(nr, ng, nb, curR, curG, curB) <= stepTolSq
-          ) {
-            leafMap[nPos] = id;
-            queue[tail++] = nPos;
+          const nPos = ns[i];
+          if (nPos < 0) continue;
+          const nid = leafMap[nPos];
+          if (nid < 0) continue;
+          const st = leafStats[nid];
+          const mr = st.sumR / Math.max(1, st.area);
+          const mg = st.sumG / Math.max(1, st.area);
+          const mb = st.sumB / Math.max(1, st.area);
+          const d = colorDistanceSq(r, g, b, mr, mg, mb);
+          if (d < bestDist) {
+            bestDist = d;
+            bestId = nid;
           }
         }
+        if (bestId >= 0) {
+          pending.push({ pos, targetId: bestId });
+        }
       }
+    }
+    for (const item of pending) {
+      const px = item.pos % workW;
+      const py = (item.pos / workW) | 0;
+      const idx = item.pos * 4;
+      leafMap[item.pos] = item.targetId;
+      const st = leafStats[item.targetId];
+      st.area += 1;
+      if (px < st.minX) st.minX = px;
+      if (px > st.maxX) st.maxX = px;
+      if (py < st.minY) st.minY = py;
+      if (py > st.maxY) st.maxY = py;
+      st.sumR += workData[idx];
+      st.sumG += workData[idx + 1];
+      st.sumB += workData[idx + 2];
+    }
+  }
 
-      leafStats.push({
-        id,
-        area,
-        minX,
-        maxX,
-        minY,
-        maxY,
-        perimeter: 0,
-        bgContact: 0,
-        sumR,
-        sumG,
-        sumB,
-      });
+  // Pass 2c: Any remaining isolated edge/line pixels become leaves normally
+  for (let y = 0; y < workH; y++) {
+    for (let x = 0; x < workW; x++) {
+      const startPos = y * workW + x;
+      if (bgMask[startPos] === 1 || leafMap[startPos] !== -1) continue;
+      growLeafFrom(startPos, false);
     }
   }
 
@@ -1006,10 +1357,11 @@ function runObjectRagSegmentation(
     const fillRatio = s.area / boxArea;
     const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
     const circularity = s.perimeter > 0 ? (4 * Math.PI * s.area) / (s.perimeter * s.perimeter) : 0;
+    const bgContactRatio = s.bgContact / Math.max(1, s.perimeter);
     const meanR = s.sumR / Math.max(1, s.area);
     const meanG = s.sumG / Math.max(1, s.area);
     const meanB = s.sumB / Math.max(1, s.area);
-    return { bw, bh, boxArea, fillRatio, aspect, circularity, meanR, meanG, meanB };
+    return { bw, bh, boxArea, fillRatio, aspect, circularity, bgContactRatio, meanR, meanG, meanB };
   };
 
   const boxOverlapFraction = (inner: LeafRegionStats, outer: LeafRegionStats): number => {
@@ -1023,6 +1375,35 @@ function runObjectRagSegmentation(
     return inter / innerBox;
   };
 
+  const isEnclosedUiChildOf = (
+    inner: LeafRegionStats,
+    outer: LeafRegionStats,
+    uiMinArea: number,
+    cardMinArea: number
+  ): boolean => {
+    if (outer.area < cardMinArea * 0.55) return false;
+    if (inner.area < uiMinArea) return false;
+    if (outer.area < inner.area * 1.8) return false;
+
+    const ip = computeGroupProps(inner);
+    const op = computeGroupProps(outer);
+    if (op.fillRatio < 0.4) return false;
+    const strictlyNested =
+      inner.minX >= outer.minX + 1 &&
+      inner.maxX <= outer.maxX - 1 &&
+      inner.minY >= outer.minY + 1 &&
+      inner.maxY <= outer.maxY - 1;
+    // Outer card's area excludes interior child cutouts, so check combined solidity or strict containment
+    const combinedFill = (outer.area + inner.area) / op.boxArea;
+    if (!strictlyNested && combinedFill < 0.62) return false;
+    if (combinedFill < 0.48) return false;
+    if (boxOverlapFraction(inner, outer) < 0.78) return false;
+    // Strictly interior to the card (does not touch outer canvas background)
+    if (ip.bgContactRatio > 0.12) return false;
+    // Recognizable geometric UI control (button, pill, card, progress bar, badge, icon)
+    return ip.fillRatio >= 0.52 || ip.circularity >= 0.54 || ip.bw >= op.bw * 0.14;
+  };
+
   // Build adjacency list per leaf
   const edges: Array<{ a: number; b: number; shared: number }> = [];
   for (const [key, shared] of edgeMap.entries()) {
@@ -1032,17 +1413,67 @@ function runObjectRagSegmentation(
   }
   edges.sort((e1, e2) => e2.shared - e1.shared);
 
+  const largeCardMinArea = Math.max(80, Math.round(workTotal * 0.045));
+  const containerCardMinArea = Math.max(110, Math.round(workTotal * 0.065));
+  const uiChildMinArea = Math.max(16, Math.round(workTotal * 0.0025));
+  const containerChildMinArea = Math.max(24, Math.round(workTotal * 0.01));
+
+  // Track which leaf regions are geometric UI Container Cards enclosing substantial UI children (Barrier 3)
+  // vs smaller enclosed UI controls/bars/icons protected from merging into parent (Barrier 2).
+  const enclosesChild = new Uint8Array(numLeaves);
+  const isProtectedChild = new Uint8Array(numLeaves);
+
+  const evaluateContainerCards = (
+    items: Array<{ rootId: number; stats: LeafRegionStats; leafIds: number[] }>
+  ) => {
+    for (const outerItem of items) {
+      const outer = outerItem.stats;
+      if (outer.area < containerCardMinArea) continue;
+      const op = computeGroupProps(outer);
+      if (op.aspect > 5.5 || op.fillRatio < 0.42) continue;
+
+      let substantialChildren = 0;
+      let enclosedAreaSum = 0;
+      for (const innerItem of items) {
+        if (innerItem.rootId === outerItem.rootId) continue;
+        const inner = innerItem.stats;
+        if (isEnclosedUiChildOf(inner, outer, uiChildMinArea, containerCardMinArea)) {
+          for (const lid of innerItem.leafIds) isProtectedChild[lid] = 1;
+          enclosedAreaSum += inner.area;
+          const ip = computeGroupProps(inner);
+          if (
+            inner.area >= Math.max(containerChildMinArea, outer.area * 0.035) &&
+            ip.bw >= op.bw * 0.16 &&
+            ip.bh >= op.bh * 0.12 &&
+            (ip.fillRatio >= 0.56 || ip.circularity >= 0.56)
+          ) {
+            substantialChildren++;
+          }
+        }
+      }
+      const solidFillWithChildren = (outer.area + enclosedAreaSum) / op.boxArea;
+      if (substantialChildren >= 1 && solidFillWithChildren >= 0.62) {
+        for (const lid of outerItem.leafIds) enclosesChild[lid] = 1;
+      }
+    }
+  };
+
+  evaluateContainerCards(
+    leafStats.map((s) => ({ rootId: s.id, stats: s, leafIds: [s.id] }))
+  );
+
   // Pass 1: Absorb tiny specks / text strokes / internal highlights into strongest touching neighbor
-  const speckThreshold = Math.max(10, Math.round(workTotal * 0.0022));
+  // (Protected enclosed UI children are never absorbed into parent cards)
+  const speckThreshold = Math.max(8, Math.round(workTotal * 0.0018));
   const bestNeighborForTiny = new Map<number, { neighbor: number; shared: number }>();
   for (const e of edges) {
-    if (leafStats[e.a].area <= speckThreshold) {
+    if (leafStats[e.a].area <= speckThreshold && isProtectedChild[e.a] === 0) {
       const prev = bestNeighborForTiny.get(e.a);
       if (!prev || e.shared > prev.shared) {
         bestNeighborForTiny.set(e.a, { neighbor: e.b, shared: e.shared });
       }
     }
-    if (leafStats[e.b].area <= speckThreshold) {
+    if (leafStats[e.b].area <= speckThreshold && isProtectedChild[e.b] === 0) {
       const prev = bestNeighborForTiny.get(e.b);
       if (!prev || e.shared > prev.shared) {
         bestNeighborForTiny.set(e.b, { neighbor: e.a, shared: e.shared });
@@ -1057,48 +1488,19 @@ function runObjectRagSegmentation(
     }
   }
 
-  // Track which leaf regions are genuine UI Container Cards strictly enclosing contrasting geometric UI pills/buttons
-  const containerCardMinArea = Math.max(120, Math.round(workTotal * 0.075));
-  const enclosesChild = new Uint8Array(numLeaves);
-  for (let j = 0; j < numLeaves; j++) {
-    const outer = leafStats[j];
-    if (outer.area < containerCardMinArea) continue;
-    const outerW = outer.maxX - outer.minX + 1;
-    const outerH = outer.maxY - outer.minY + 1;
-    const outerFill = outer.area / Math.max(1, outerW * outerH);
-    if (outerFill < 0.72) continue;
+  // Re-evaluate enclosesChild on post-Pass-1 groups so cards with absorbed labels are accurately flagged
+  const postPass1Roots = new Set<number>();
+  for (let i = 0; i < numLeaves; i++) postPass1Roots.add(find(i));
+  evaluateContainerCards(
+    Array.from(postPass1Roots).map((r) => ({
+      rootId: r,
+      stats: groupStats[r],
+      leafIds: groupStats[r].leafIds,
+    }))
+  );
 
-    const oR = outer.sumR / outer.area;
-    const oG = outer.sumG / outer.area;
-    const oB = outer.sumB / outer.area;
-
-    for (let i = 0; i < numLeaves; i++) {
-      if (i === j) continue;
-      const inner = leafStats[i];
-      if (inner.area < Math.max(24, Math.round(workTotal * 0.01))) continue;
-      if (outer.area < inner.area * 2.5) continue;
-      const innerW = inner.maxX - inner.minX + 1;
-      const innerH = inner.maxY - inner.minY + 1;
-      if (innerW < outerW * 0.15 || innerH < outerH * 0.12) continue;
-      const innerFill = inner.area / Math.max(1, innerW * innerH);
-      if (innerFill < 0.62) continue;
-      const cDiff = colorDistanceSq(
-        oR,
-        oG,
-        oB,
-        inner.sumR / inner.area,
-        inner.sumG / inner.area,
-        inner.sumB / inner.area
-      );
-      if (cDiff > 2000 && boxOverlapFraction(inner, outer) >= 0.8) {
-        enclosesChild[j] = 1;
-        break;
-      }
-    }
-  }
-
-  // Pass 1b: Dissolve thin dark outlines / strokes (e.g. illustration outlines) into adjacent non-container object parts
-  // so outlines bridge adjacent parts of the same object (tail + fuselage + wings) instead of splitting them
+  // Pass 1b: Dissolve thin dark outlines / strokes into their single strongest non-protected neighbor.
+  // Each outline leaf is mapped once so outlines never bridge two distinct adjacent objects!
   const isThinOutlineLeaf = (s: LeafRegionStats) => {
     const bw = s.maxX - s.minX + 1;
     const bh = s.maxY - s.minY + 1;
@@ -1106,111 +1508,252 @@ function runObjectRagSegmentation(
     const thickness = (2 * s.area) / Math.max(1, s.perimeter);
     return thickness <= 3.6 && fill < 0.35 && s.area < workTotal * 0.08;
   };
+  const bestNeighborForOutline = new Map<number, { neighbor: number; shared: number }>();
   for (const e of edges) {
     const ra = find(e.a);
     const rb = find(e.b);
     if (ra === rb) continue;
-    const aIsContainer = groupStats[ra].leafIds.some((lid) => enclosesChild[lid] === 1);
-    const bIsContainer = groupStats[rb].leafIds.some((lid) => enclosesChild[lid] === 1);
-    if (isThinOutlineLeaf(leafStats[e.a]) && !bIsContainer && !aIsContainer) {
-      unionGroups(ra, rb);
-    } else if (isThinOutlineLeaf(leafStats[e.b]) && !aIsContainer && !bIsContainer) {
+    const aProtected = groupStats[ra].leafIds.some(
+      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1
+    );
+    const bProtected = groupStats[rb].leafIds.some(
+      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1
+    );
+    if (aProtected || bProtected) continue;
+
+    if (groupStats[ra].leafIds.length === 1 && isThinOutlineLeaf(leafStats[e.a]) && !isThinOutlineLeaf(leafStats[e.b])) {
+      const prev = bestNeighborForOutline.get(e.a);
+      if (!prev || e.shared > prev.shared) {
+        bestNeighborForOutline.set(e.a, { neighbor: e.b, shared: e.shared });
+      }
+    }
+    if (groupStats[rb].leafIds.length === 1 && isThinOutlineLeaf(leafStats[e.b]) && !isThinOutlineLeaf(leafStats[e.a])) {
+      const prev = bestNeighborForOutline.get(e.b);
+      if (!prev || e.shared > prev.shared) {
+        bestNeighborForOutline.set(e.b, { neighbor: e.a, shared: e.shared });
+      }
+    }
+  }
+  for (const [outlineId, info] of bestNeighborForOutline.entries()) {
+    const ra = find(outlineId);
+    const rb = find(info.neighbor);
+    if (ra !== rb) {
       unionGroups(ra, rb);
     }
   }
 
-  // Pass 2: Merge multi-color parts of unified objects while protecting UI cards & enclosed UI pills
-  const largeCardMinArea = Math.max(80, Math.round(workTotal * 0.05));
-  const uiChildMinArea = Math.max(20, Math.round(workTotal * 0.0035));
-
+  // Detect stacked backing cards that hug a flagged Container Card (e.g. layered tilted cards behind a hero card)
+  // so they stay distinct from overlapping illustrations/objects above them (Barrier 5).
+  const isStackedCard = new Uint8Array(numLeaves);
+  const sharedWithContainer = new Map<number, number>();
   for (const e of edges) {
     const ra = find(e.a);
     const rb = find(e.b);
     if (ra === rb) continue;
-
-    const ga = groupStats[ra];
-    const gb = groupStats[rb];
-    const pa = computeGroupProps(ga);
-    const pb = computeGroupProps(gb);
-
-    const aBoxPerim = 2 * (pa.bw + pa.bh);
-    const bBoxPerim = 2 * (pb.bw + pb.bh);
-    const minPerim = Math.max(1, Math.min(aBoxPerim, bBoxPerim));
-    const contactRatio = e.shared / minPerim;
-
-    const aIsLargeGeom = ga.area >= largeCardMinArea && pa.fillRatio >= 0.72 && pa.aspect <= 5.5;
-    const bIsLargeGeom = gb.area >= largeCardMinArea && pb.fillRatio >= 0.72 && pb.aspect <= 5.5;
-
-    // Barrier 1: Two large geometric shapes/cards never merge together
-    if (aIsLargeGeom && bIsLargeGeom) {
-      continue;
-    }
-
-    // Barrier 2: Distinct geometric UI pill/button/circle strictly enclosed inside a larger geometric container
-    const colorDiffSq = colorDistanceSq(pa.meanR, pa.meanG, pa.meanB, pb.meanR, pb.meanG, pb.meanB);
-    if (
-      gb.area >= largeCardMinArea * 0.6 &&
-      pb.fillRatio >= 0.66 &&
-      ga.area >= uiChildMinArea &&
-      gb.area >= ga.area * 2.4 &&
-      boxOverlapFraction(ga, gb) >= 0.8 &&
-      (pa.fillRatio >= 0.68 || pa.circularity >= 0.68) &&
-      colorDiffSq > 2000
-    ) {
-      continue;
-    }
-    if (
-      ga.area >= largeCardMinArea * 0.6 &&
-      pa.fillRatio >= 0.66 &&
-      gb.area >= uiChildMinArea &&
-      ga.area >= gb.area * 2.4 &&
-      boxOverlapFraction(gb, ga) >= 0.8 &&
-      (pb.fillRatio >= 0.68 || pb.circularity >= 0.68) &&
-      colorDiffSq > 2000
-    ) {
-      continue;
-    }
-
-    // Barrier 3: Genuine UI container card (with enclosed contrasting UI pills/buttons) never merges with external objects/cards
-    const aHasChild = ga.leafIds.some((lid) => enclosesChild[lid] === 1);
-    const bHasChild = gb.leafIds.some((lid) => enclosesChild[lid] === 1);
-    if (
-      ga.area >= containerCardMinArea &&
-      pa.fillRatio >= 0.7 &&
-      aHasChild &&
-      boxOverlapFraction(gb, ga) < 0.65
-    ) {
-      continue;
-    }
-    if (
-      gb.area >= containerCardMinArea &&
-      pb.fillRatio >= 0.7 &&
-      bHasChild &&
-      boxOverlapFraction(ga, gb) < 0.65
-    ) {
-      continue;
-    }
-
-    // Barrier 4: Two sizable independent objects that only graze at a tiny 1-4px corner
-    if (
-      ga.area >= workTotal * 0.015 &&
-      gb.area >= workTotal * 0.015 &&
-      e.shared < 7 &&
-      contactRatio < 0.025
-    ) {
-      continue;
-    }
-
-    // Merge touching parts (e.g. wing-to-fuselage, tail-to-body, limbs-to-torso) into one unified multi-color object
-    if (
-      e.shared >= 7 ||
-      contactRatio >= 0.028 ||
-      ga.area < uiChildMinArea ||
-      gb.area < uiChildMinArea
-    ) {
-      unionGroups(ra, rb);
+    const aIsCont = groupStats[ra].leafIds.some((lid) => enclosesChild[lid] === 1);
+    const bIsCont = groupStats[rb].leafIds.some((lid) => enclosesChild[lid] === 1);
+    if (aIsCont && !bIsCont) {
+      sharedWithContainer.set(rb, (sharedWithContainer.get(rb) ?? 0) + e.shared);
+    } else if (bIsCont && !aIsCont) {
+      sharedWithContainer.set(ra, (sharedWithContainer.get(ra) ?? 0) + e.shared);
     }
   }
+  for (const [rootId, sharedCont] of sharedWithContainer.entries()) {
+    const g = groupStats[rootId];
+    const isProt = g.leafIds.some((lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1);
+    if (isProt || g.area < containerChildMinArea) continue;
+    const nonBgPerim = Math.max(1, g.perimeter - g.bgContact);
+    if (sharedCont / nonBgPerim >= 0.28) {
+      for (const lid of g.leafIds) isStackedCard[lid] = 1;
+    }
+  }
+
+  // Pass 2: Merge multi-color parts of unified objects while protecting UI cards & enclosed UI pills/bars.
+  // Run Pass 2a on leaf edges, then Pass 2b on summed group-to-group edges so multi-leaf boundaries
+  // (e.g. head/beard/neck meeting collar/hand/shirt) evaluate their true total shared contact!
+  const runMergePass = (passEdges: Array<{ a: number; b: number; shared: number }>) => {
+    for (const e of passEdges) {
+      const ra = find(e.a);
+      const rb = find(e.b);
+      if (ra === rb) continue;
+
+      const ga = groupStats[ra];
+      const gb = groupStats[rb];
+      const pa = computeGroupProps(ga);
+      const pb = computeGroupProps(gb);
+
+      const aBoxPerim = 2 * (pa.bw + pa.bh);
+      const bBoxPerim = 2 * (pb.bw + pb.bh);
+      const minPerim = Math.max(1, Math.min(aBoxPerim, bBoxPerim));
+      const contactRatio = e.shared / minPerim;
+
+      const aIsLargeGeom =
+        ga.area >= largeCardMinArea &&
+        pa.aspect <= 5.5 &&
+        (pa.fillRatio >= 0.82 || (pa.fillRatio >= 0.76 && !ga.isMultiColor));
+      const bIsLargeGeom =
+        gb.area >= largeCardMinArea &&
+        pb.aspect <= 5.5 &&
+        (pb.fillRatio >= 0.82 || (pb.fillRatio >= 0.76 && !gb.isMultiColor));
+
+      // Barrier 1: Two large geometric shapes/cards never merge together
+      if (aIsLargeGeom && bIsLargeGeom) {
+        continue;
+      }
+
+      // Barrier 2: Distinct geometric UI pill/button/progress-bar/circle strictly enclosed inside a geometric container
+      // Purely edge + geometry based (works even on same-tone dark-on-dark UI elements!)
+      if (
+        isEnclosedUiChildOf(ga, gb, uiChildMinArea, largeCardMinArea) ||
+        isEnclosedUiChildOf(gb, ga, uiChildMinArea, largeCardMinArea)
+      ) {
+        continue;
+      }
+
+      // Barrier 3: Genuine UI container card never merges with external objects/cards
+      // (Note: container card leaf fillRatio is naturally ~0.40-0.65 because enclosed pills are punched out)
+      const aHasChild = ga.leafIds.some((lid) => enclosesChild[lid] === 1);
+      const bHasChild = gb.leafIds.some((lid) => enclosesChild[lid] === 1);
+      if (
+        ga.area >= containerCardMinArea &&
+        pa.fillRatio >= 0.34 &&
+        aHasChild &&
+        boxOverlapFraction(gb, ga) < 0.65
+      ) {
+        continue;
+      }
+      if (
+        gb.area >= containerCardMinArea &&
+        pb.fillRatio >= 0.34 &&
+        bHasChild &&
+        boxOverlapFraction(ga, gb) < 0.65
+      ) {
+        continue;
+      }
+
+      // Barrier 4: Independent adjacent objects/tables/waves that only graze along a short tangent
+      // Also guards against thin shelves/slivers (e.g. table top at bottom edge) bridging two separate objects.
+      const bothHuge = ga.area >= workTotal * 0.04 && gb.area >= workTotal * 0.04;
+      const bothSizable = ga.area >= workTotal * 0.022 && gb.area >= workTotal * 0.022;
+      const bothNonTiny = ga.area >= workTotal * 0.0045 && gb.area >= workTotal * 0.0045;
+      const overlapFrac = Math.max(boxOverlapFraction(ga, gb), boxOverlapFraction(gb, ga));
+      const xInter = Math.max(0, Math.min(ga.maxX, gb.maxX) - Math.max(ga.minX, gb.minX) + 1);
+      const yInter = Math.max(0, Math.min(ga.maxY, gb.maxY) - Math.max(ga.minY, gb.minY) + 1);
+      const xSpanRatio = xInter / Math.max(1, Math.min(pa.bw, pb.bw));
+      const ySpanRatio = yInter / Math.max(1, Math.min(pa.bh, pb.bh));
+      const sizableLimit = xSpanRatio >= 0.8 ? 0.07 : 0.14;
+      const nonTinyLimit = xSpanRatio >= 0.8 ? 0.07 : 0.12;
+      if (bothHuge && overlapFrac < 0.26 && xSpanRatio < 0.38 && contactRatio < 0.22) {
+        continue;
+      }
+      if (bothSizable && contactRatio < sizableLimit && overlapFrac < 0.28) {
+        continue;
+      }
+      if (bothNonTiny && contactRatio < nonTinyLimit && overlapFrac < 0.28) {
+        continue;
+      }
+      if (
+        ga.area >= workTotal * 0.008 &&
+        gb.area >= workTotal * 0.008 &&
+        e.shared < 7 &&
+        contactRatio < 0.05
+      ) {
+        continue;
+      }
+
+      // Corner / Extension-Neck Guard: prevent a sizable object from swallowing an external
+      // narrow shelf, table edge, or adjacent sliver across a tiny corner contact that extends the bounding box
+      const aBig = ga.area >= workTotal * 0.008;
+      const bBig = gb.area >= workTotal * 0.008;
+      if ((aBig || bBig) && !(aBig && bBig)) {
+        const big = aBig ? ga : gb;
+        const small = aBig ? gb : ga;
+        const smallProps = aBig ? pb : pa;
+        const smallNonTiny = small.area >= Math.max(24, workTotal * 0.0005);
+        if (smallNonTiny && boxOverlapFraction(small, big) < 0.35) {
+          const dxGrow = Math.max(0, big.minX - small.minX) + Math.max(0, small.maxX - big.maxX);
+          const dyGrow = Math.max(0, big.minY - small.minY) + Math.max(0, small.maxY - big.maxY);
+          const minGrowW = Math.max(10, Math.round(workW * 0.04));
+          const minGrowH = Math.max(10, Math.round(workH * 0.04));
+          const extendsHoriz = dxGrow >= minGrowW && dxGrow >= dyGrow;
+          const extendsVert = dyGrow >= minGrowH && dyGrow > dxGrow;
+          const stackedPortraitMerge =
+            extendsVert && xSpanRatio >= 0.55 && e.shared >= Math.min(pa.bw, pb.bw) * 0.35;
+
+          if (!stackedPortraitMerge) {
+            // Elongated thin strip/shelf grazing at a short end must never bridge two objects
+            if (
+              smallProps.aspect >= 3.4 &&
+              contactRatio < 0.22 &&
+              (extendsHoriz || extendsVert)
+            ) {
+              continue;
+            }
+            if ((extendsHoriz || extendsVert) && contactRatio < 0.14 && xSpanRatio < 0.45 && ySpanRatio < 0.45) {
+              continue;
+            }
+          }
+        }
+      }
+
+      // Separate canvas-corner uniform backdrop shapes (e.g. decorative corner wave behind a device/laptop)
+      if (bothSizable && overlapFrac < 0.28 && xSpanRatio < 0.55) {
+        const touchesCorner = (s: LeafRegionStats) =>
+          (s.minX === 0 || s.maxX === workW - 1) && (s.minY === 0 || s.maxY === workH - 1);
+        const aCornerUniform = !ga.isMultiColor && touchesCorner(ga);
+        const bCornerUniform = !gb.isMultiColor && touchesCorner(gb);
+        if ((aCornerUniform || bCornerUniform) && contactRatio < 0.28) {
+          const colorDelta = Math.sqrt(
+            colorDistanceSq(pa.meanR, pa.meanG, pa.meanB, pb.meanR, pb.meanG, pb.meanB)
+          );
+          if (colorDelta >= 85) {
+            continue;
+          }
+        }
+      }
+
+      // Barrier 5: Stacked backing cards hugging a container card stay separate from adjacent cards & illustrations
+      const aStacked = ga.leafIds.some((lid) => isStackedCard[lid] === 1);
+      const bStacked = gb.leafIds.some((lid) => isStackedCard[lid] === 1);
+      if ((aStacked || bStacked) && ga.area >= containerChildMinArea && gb.area >= containerChildMinArea) {
+        continue;
+      }
+
+      // Merge touching parts (e.g. wing-to-fuselage, tail-to-body, head-to-torso) into one unified object
+      if (
+        e.shared >= 7 ||
+        contactRatio >= 0.028 ||
+        ga.area < uiChildMinArea ||
+        gb.area < uiChildMinArea
+      ) {
+        unionGroups(ra, rb);
+      }
+    }
+  };
+
+  runMergePass(edges);
+
+  // Sum shared boundaries between merged groups and run Pass 2b
+  const groupEdgeSum = new Map<number, number>();
+  for (const e of edges) {
+    const ra = find(e.a);
+    const rb = find(e.b);
+    if (ra === rb) continue;
+    const lo = ra < rb ? ra : rb;
+    const hi = ra < rb ? rb : ra;
+    const key = lo * numLeaves + hi;
+    groupEdgeSum.set(key, (groupEdgeSum.get(key) ?? 0) + e.shared);
+  }
+  const groupEdges: Array<{ a: number; b: number; shared: number }> = [];
+  for (const [key, shared] of groupEdgeSum.entries()) {
+    groupEdges.push({
+      a: Math.floor(key / numLeaves),
+      b: key % numLeaves,
+      shared,
+    });
+  }
+  groupEdges.sort((e1, e2) => e2.shared - e1.shared);
+  runMergePass(groupEdges);
 
   const mergedRootOfLeaf = new Int32Array(numLeaves);
   const mergedObjects = new Map<number, LeafRegionStats & { isMultiColor: boolean; leafIds: number[] }>();
@@ -1260,15 +1803,21 @@ function buildDetectedRegionFromWorkGroup(
   const bw = Math.max(1, approxMaxX - approxX + 1);
   const bh = Math.max(1, approxMaxY - approxY + 1);
 
-  // Build working-resolution binary mask of the merged object for shape classification
+  // Build working-resolution binary mask of the merged object for shape classification + interior seed
   const gW = Math.max(1, grp.maxX - grp.minX + 1);
   const gH = Math.max(1, grp.maxY - grp.minY + 1);
   const subMask = new Uint8Array(gW * gH);
+  let sumWx = 0;
+  let sumWy = 0;
+  let maskCount = 0;
   for (let wy = grp.minY; wy <= grp.maxY; wy++) {
     for (let wx = grp.minX; wx <= grp.maxX; wx++) {
       const lid = rag.leafMap[wy * rag.workW + wx];
       if (lid >= 0 && leafSet.has(lid)) {
         subMask[(wy - grp.minY) * gW + (wx - grp.minX)] = 1;
+        sumWx += wx;
+        sumWy += wy;
+        maskCount += 1;
       }
     }
   }
@@ -1277,7 +1826,6 @@ function buildDetectedRegionFromWorkGroup(
   const scaleArea = rag.scaleX * rag.scaleY;
   const fullArea = Math.max(1, Math.round(geo.area * scaleArea));
 
-  // If the object is multi-color and touches multiple shapes/parts, classify as organic object unless strictly geometric
   const finalShape: ShapeGeometry =
     grp.isMultiColor && geo.fillRatio < 0.72 && geo.circularity < 0.76
       ? 'organic'
@@ -1285,15 +1833,41 @@ function buildDetectedRegionFromWorkGroup(
   const finalCategory: LayerCategory =
     finalShape === 'organic' ? 'object' : geo.category;
 
-  const seedPoint =
-    typeof seedFullX === 'number' && typeof seedFullY === 'number'
-      ? {
-          x: Math.max(0, Math.min(bw - 1, Math.round(seedFullX) - bx)),
-          y: Math.max(0, Math.min(bh - 1, Math.round(seedFullY) - by)),
+  let seedPoint: { x: number; y: number } | undefined;
+  if (typeof seedFullX === 'number' && typeof seedFullY === 'number') {
+    seedPoint = {
+      x: Math.max(0, Math.min(bw - 1, Math.round(seedFullX) - bx)),
+      y: Math.max(0, Math.min(bh - 1, Math.round(seedFullY) - by)),
+    };
+  } else if (maskCount > 0) {
+    // Pick nearest foreground work-pixel to the mask centroid so auto-scanned UI children also get a valid interior seed
+    const cx = sumWx / maskCount;
+    const cy = sumWy / maskCount;
+    let bestWx = Math.round(cx);
+    let bestWy = Math.round(cy);
+    let bestDist = Infinity;
+    for (let ly = 0; ly < gH; ly++) {
+      for (let lx = 0; lx < gW; lx++) {
+        if (subMask[ly * gW + lx] === 1) {
+          const wx = grp.minX + lx;
+          const wy = grp.minY + ly;
+          const d = (wx - cx) * (wx - cx) + (wy - cy) * (wy - cy);
+          if (d < bestDist) {
+            bestDist = d;
+            bestWx = wx;
+            bestWy = wy;
+          }
         }
-      : undefined;
+      }
+    }
+    const fullSeedX = Math.round((bestWx + 0.5) * rag.scaleX);
+    const fullSeedY = Math.round((bestWy + 0.5) * rag.scaleY);
+    seedPoint = {
+      x: Math.max(0, Math.min(bw - 1, fullSeedX - bx)),
+      y: Math.max(0, Math.min(bh - 1, fullSeedY - by)),
+    };
+  }
 
-  // Verify color count inside group to know if multi-color object preservation is required
   const isMultiColorObject = grp.isMultiColor || finalCategory === 'object';
 
   void data;

@@ -10,6 +10,8 @@ import type {
 } from '../types/layers';
 import {
   applyTransparentCleanup,
+  classifyGeometry,
+  colorDistanceSq,
   estimateBackgroundColor,
   scanConnectedComponents,
   smartSelectAtPoint,
@@ -109,6 +111,158 @@ export function renderLayerTransparentPng(
   return cropCanvas.toDataURL('image/png');
 }
 
+/**
+ * Analyzes a user-drawn Box Crop region to pick smart edge-cleanup defaults and detect the cropped shape.
+ */
+export function analyzeManualCropBox(
+  source: LoadedSourceCanvas,
+  bbox: PixelBox
+): {
+  category: ExtractedLayer['category'];
+  shape: ExtractedLayer['shape'];
+  cleanup: Partial<CleanupOptions>;
+} {
+  const x = Math.max(0, Math.min(source.width - 1, Math.round(bbox.x)));
+  const y = Math.max(0, Math.min(source.height - 1, Math.round(bbox.y)));
+  const w = Math.max(2, Math.min(source.width - x, Math.round(bbox.width)));
+  const h = Math.max(2, Math.min(source.height - y, Math.round(bbox.height)));
+
+  const rawCrop = source.ctx.getImageData(x, y, w, h);
+  const data = rawCrop.data;
+  const localBg = estimateBackgroundColor(data, w, h);
+
+  let perimCount = 0;
+  let canvasBgCount = 0;
+  let localBgCount = 0;
+  const sampleEdge = (px: number, py: number) => {
+    perimCount++;
+    const idx = (py * w + px) * 4;
+    if (data[idx + 3] < 20) {
+      canvasBgCount++;
+      localBgCount++;
+      return;
+    }
+    if (
+      colorDistanceSq(
+        data[idx],
+        data[idx + 1],
+        data[idx + 2],
+        source.bgColor[0],
+        source.bgColor[1],
+        source.bgColor[2]
+      ) <= 26 * 26 * 3
+    ) {
+      canvasBgCount++;
+    }
+    if (
+      colorDistanceSq(
+        data[idx],
+        data[idx + 1],
+        data[idx + 2],
+        localBg[0],
+        localBg[1],
+        localBg[2]
+      ) <= 22 * 22 * 3
+    ) {
+      localBgCount++;
+    }
+  };
+  const stepX = Math.max(1, Math.floor(w / 24));
+  const stepY = Math.max(1, Math.floor(h / 24));
+  for (let px = 0; px < w; px += stepX) {
+    sampleEdge(px, 0);
+    sampleEdge(px, h - 1);
+  }
+  for (let py = 0; py < h; py += stepY) {
+    sampleEdge(0, py);
+    sampleEdge(w - 1, py);
+  }
+
+  const canvasBgFrac = perimCount > 0 ? canvasBgCount / perimCount : 0;
+  const localBgFrac = perimCount > 0 ? localBgCount / perimCount : 0;
+
+  // Find interior pixel most distinct from localBg as automatic anchor seedPoint
+  let bestSeed = { x: Math.floor(w / 2), y: Math.floor(h / 2) };
+  let maxDistSq = -1;
+  const gxStart = Math.max(1, Math.floor(w * 0.2));
+  const gxEnd = Math.min(w - 2, Math.ceil(w * 0.8));
+  const gyStart = Math.max(1, Math.floor(h * 0.2));
+  const gyEnd = Math.min(h - 2, Math.ceil(h * 0.8));
+  const gStepX = Math.max(1, Math.floor((gxEnd - gxStart) / 8));
+  const gStepY = Math.max(1, Math.floor((gyEnd - gyStart) / 8));
+
+  for (let py = gyStart; py <= gyEnd; py += gStepY) {
+    for (let px = gxStart; px <= gxEnd; px += gStepX) {
+      const idx = (py * w + px) * 4;
+      if (data[idx + 3] < 20) continue;
+      const d = colorDistanceSq(data[idx], data[idx + 1], data[idx + 2], localBg[0], localBg[1], localBg[2]);
+      if (d > maxDistSq) {
+        maxDistSq = d;
+        bestSeed = { x: px, y: py };
+      }
+    }
+  }
+
+  let cleanup: Partial<CleanupOptions>;
+  if (canvasBgFrac >= 0.42) {
+    cleanup = {
+      tolerance: 26,
+      edgeFeather: 1,
+      punchInteriorHoles: false,
+      preserveEnclosedChildren: true,
+      defringe: true,
+      useLocalCropBg: false,
+      preserveMultiColorObject: true,
+      seedPoint: bestSeed,
+    };
+  } else if (localBgFrac >= 0.42 && maxDistSq >= 64) {
+    cleanup = {
+      tolerance: 28,
+      edgeFeather: 1,
+      punchInteriorHoles: false,
+      preserveEnclosedChildren: true,
+      defringe: true,
+      useLocalCropBg: true,
+      preserveMultiColorObject: false,
+      seedPoint: bestSeed,
+    };
+  } else {
+    // Tight interior crop with no uniform backdrop: preserve 100% opaque pixels
+    cleanup = {
+      tolerance: 0,
+      edgeFeather: 0,
+      punchInteriorHoles: false,
+      preserveEnclosedChildren: true,
+      defringe: false,
+      preserveMultiColorObject: true,
+    };
+  }
+
+  const cleaned = applyTransparentCleanup(data, w, h, {
+    tolerance: cleanup.tolerance ?? 26,
+    edgeFeather: cleanup.edgeFeather ?? 1,
+    punchInteriorHoles: false,
+    preserveEnclosedChildren: true,
+    defringe: cleanup.defringe ?? true,
+    bgColor: source.bgColor,
+    useLocalCropBg: cleanup.useLocalCropBg,
+    preserveMultiColorObject: cleanup.preserveMultiColorObject,
+    seedPoint: cleanup.seedPoint,
+  });
+
+  const mask = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    if (cleaned[i * 4 + 3] >= 24) mask[i] = 1;
+  }
+  const geo = classifyGeometry(mask, w, h);
+
+  return {
+    category: geo.category,
+    shape: geo.shape,
+    cleanup,
+  };
+}
+
 export function runLocalShapeScan(source: LoadedSourceCanvas, tolerance = 38) {
   return scanConnectedComponents(
     source.imageData.data,
@@ -135,13 +289,51 @@ export function runLocalSmartSelect(
   );
 }
 
+export function dataUrlToBlob(dataUrl: string): Blob | null {
+  if (!dataUrl.startsWith('data:')) return null;
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return null;
+  const header = dataUrl.slice(5, commaIdx);
+  const body = dataUrl.slice(commaIdx + 1);
+  const mime = header.split(';')[0] || 'application/octet-stream';
+  const isBase64 = header.includes(';base64');
+
+  if (isBase64) {
+    const binary = atob(body);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+
+  return new Blob([decodeURIComponent(body)], { type: mime });
+}
+
 export function downloadDataUrl(dataUrl: string, filename: string): void {
+  let href = dataUrl;
+  let shouldRevoke = false;
+  if (dataUrl.startsWith('data:')) {
+    const blob = dataUrlToBlob(dataUrl);
+    if (blob) {
+      href = URL.createObjectURL(blob);
+      shouldRevoke = true;
+    }
+  }
+
   const link = document.createElement('a');
-  link.href = dataUrl;
+  link.href = href;
   link.download = filename;
+  link.rel = 'noopener';
+  link.style.display = 'none';
   document.body.appendChild(link);
   link.click();
-  document.body.removeChild(link);
+  setTimeout(() => {
+    link.remove();
+  }, 250);
+  if (shouldRevoke) {
+    setTimeout(() => URL.revokeObjectURL(href), 10000);
+  }
 }
 
 export async function exportRemotionZipBundle(

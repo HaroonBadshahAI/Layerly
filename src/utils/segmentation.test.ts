@@ -543,4 +543,216 @@ test('smartSelectAtPoint and applyTransparentCleanup preserve shaded off-white p
   assert.equal(cleaned[(ly * cropW + lx) * 4 + 3], 255);
 });
 
+test('smartSelectAtPoint and scanConnectedComponents isolate dark-on-dark nested UI pill inside black card', () => {
+  const w = 180;
+  const h = 120;
+  const buf = createBuffer(w, h, [255, 255, 255, 255]);
 
+  // Black UI card #1C2127
+  drawRect(buf, w, 16, 16, 148, 88, [28, 33, 39, 255]);
+  // Subtle 2px border around nested dark pill + dark pill fill #2B313A (very close in color to card!)
+  drawRect(buf, w, 34, 42, 76, 30, [62, 70, 82, 255]);
+  drawRect(buf, w, 36, 44, 72, 26, [43, 49, 58, 255]);
+  // White icon inside the dark pill
+  drawRect(buf, w, 46, 52, 10, 10, [255, 255, 255, 255]);
+
+  // Clicking inside the dark pill at (72, 57) must isolate ONLY the nested dark pill, NOT the whole black card
+  const pillSel = smartSelectAtPoint(buf, w, h, 72, 57, 36);
+  assert.ok(pillSel !== null);
+  assert.ok(pillSel.bbox.width >= 68 && pillSel.bbox.width <= 90, `expected pill width ~76, got ${pillSel.bbox.width}`);
+  assert.ok(pillSel.bbox.height >= 24 && pillSel.bbox.height <= 42, `expected pill height ~30, got ${pillSel.bbox.height}`);
+
+  // Cropping and cleaning the dark pill must strip the outer #1C2127 card while keeping dark pill + white icon opaque
+  const cw = pillSel.bbox.width;
+  const ch = pillSel.bbox.height;
+  const crop = new Uint8ClampedArray(cw * ch * 4);
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const si = ((pillSel.bbox.y + y) * w + (pillSel.bbox.x + x)) * 4;
+      const di = (y * cw + x) * 4;
+      crop[di] = buf[si];
+      crop[di + 1] = buf[si + 1];
+      crop[di + 2] = buf[si + 2];
+      crop[di + 3] = buf[si + 3];
+    }
+  }
+
+  const cleaned = applyTransparentCleanup(crop, cw, ch, {
+    tolerance: 32,
+    edgeFeather: 1,
+    punchInteriorHoles: false,
+    preserveEnclosedChildren: true,
+    defringe: true,
+    seedPoint: pillSel.seedPoint,
+    bgColor: [255, 255, 255],
+  });
+
+  // Outer card pad corner (0, 0) is transparent
+  assert.equal(cleaned[3], 0);
+  // Dark pill interior stays 100% opaque
+  const pIx = 72 - pillSel.bbox.x;
+  const pIy = 57 - pillSel.bbox.y;
+  assert.equal(cleaned[(pIy * cw + pIx) * 4 + 3], 255);
+  // Enclosed white icon inside dark pill stays 100% opaque (even though bgColor is white!)
+  const wIx = 50 - pillSel.bbox.x;
+  const wIy = 57 - pillSel.bbox.y;
+  assert.equal(cleaned[(wIy * cw + wIx) * 4 + 3], 255);
+
+  // Local auto-scan must detect BOTH the outer black card AND the nested dark pill
+  const scanned = scanConnectedComponents(buf, w, h, 36, 120);
+  assert.ok(scanned.length >= 2, `expected >= 2 regions (card + dark pill), got ${scanned.length}`);
+  assert.ok(scanned[0].area > scanned[1].area);
+});
+
+test('applyTransparentCleanup keeps enclosed white interior patches solid with smooth edgeFeather', () => {
+  const w = 60;
+  const h = 60;
+  const buf = createBuffer(w, h, [255, 255, 255, 255]);
+  // Dark outer shape (like jacket/hair) enclosing a bright white interior patch (like white shirt/highlight)
+  drawRect(buf, w, 10, 10, 40, 40, [30, 35, 44, 255]);
+  drawRect(buf, w, 20, 20, 20, 20, [255, 255, 255, 255]);
+
+  const cleaned = applyTransparentCleanup(buf, w, h, {
+    tolerance: 36,
+    edgeFeather: 1,
+    punchInteriorHoles: false,
+    preserveEnclosedChildren: true,
+    defringe: true,
+    seedPoint: { x: 15, y: 15 },
+    bgColor: [255, 255, 255],
+    preserveMultiColorObject: true,
+  });
+
+  // Outer canvas white corner is transparent
+  assert.equal(cleaned[3], 0);
+  // Deep enclosed white patch at (30, 30) remains 100% opaque
+  assert.equal(cleaned[(30 * w + 30) * 4 + 3], 255);
+  // Smooth boundary pixel on edge (10, 30) has smooth anti-aliased alpha (0 < alpha < 255)
+  const edgeAlpha = cleaned[(30 * w + 10) * 4 + 3];
+  assert.ok(edgeAlpha > 0 && edgeAlpha < 255, `expected anti-aliased edge alpha in (0,255), got ${edgeAlpha}`);
+});
+
+test('smartSelectAtPoint and applyTransparentCleanup isolate entire human with white shirt on off-white backdrop', () => {
+  const w = 180;
+  const h = 140;
+  // Off-white #F9F8F6 studio backdrop with foreground touching bottom edge (like a seated portrait)
+  const buf = createBuffer(w, h, [249, 248, 246, 255]);
+
+  // White sticker halo around the person
+  drawRect(buf, w, 46, 16, 68, 124, [255, 255, 255, 255]);
+  // Dark hair + skin face
+  drawRect(buf, w, 66, 20, 28, 14, [32, 28, 26, 255]);
+  drawRect(buf, w, 68, 32, 24, 22, [214, 162, 134, 255]);
+  // Light/white polo shirt (#ECECEE, very close to #F9F8F6!)
+  drawRect(buf, w, 50, 54, 60, 48, [236, 236, 238, 255]);
+  // Subtle collar/pocket crease on shirt
+  drawRect(buf, w, 74, 58, 8, 14, [196, 198, 204, 255]);
+  // Dark trousers reaching bottom of image
+  drawRect(buf, w, 52, 102, 56, 38, [34, 38, 46, 255]);
+
+  // Clicking on the white polo shirt at (65, 76) must select the ENTIRE person from hair to pants
+  const personSel = smartSelectAtPoint(buf, w, h, 65, 76, 38);
+  assert.ok(personSel !== null);
+  assert.ok(personSel.bbox.height >= 110, `expected full person height >= 110, got ${personSel.bbox.height}`);
+  assert.ok(personSel.bbox.width >= 55, `expected full person width >= 55, got ${personSel.bbox.width}`);
+
+  const cw = personSel.bbox.width;
+  const ch = personSel.bbox.height;
+  const crop = new Uint8ClampedArray(cw * ch * 4);
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const si = ((personSel.bbox.y + y) * w + (personSel.bbox.x + x)) * 4;
+      const di = (y * cw + x) * 4;
+      crop[di] = buf[si];
+      crop[di + 1] = buf[si + 1];
+      crop[di + 2] = buf[si + 2];
+      crop[di + 3] = buf[si + 3];
+    }
+  }
+
+  const cleaned = applyTransparentCleanup(crop, cw, ch, {
+    tolerance: 36,
+    edgeFeather: 1,
+    punchInteriorHoles: false,
+    preserveEnclosedChildren: true,
+    defringe: true,
+    seedPoint: personSel.seedPoint,
+    bgColor: [249, 248, 246],
+    preserveMultiColorObject: true,
+  });
+
+  // Top-left off-white backdrop corner is transparent
+  assert.equal(cleaned[3], 0);
+  // White polo shirt interior at (65 - bbox.x, 76 - bbox.y) stays 100% opaque
+  const sx = 65 - personSel.bbox.x;
+  const sy = 76 - personSel.bbox.y;
+  assert.equal(cleaned[(sy * cw + sx) * 4 + 3], 255);
+  // Hair at (80 - bbox.x, 26 - bbox.y) stays 100% opaque
+  const hx = 80 - personSel.bbox.x;
+  const hy = 26 - personSel.bbox.y;
+  assert.equal(cleaned[(hy * cw + hx) * 4 + 3], 255);
+});
+
+test('scanConnectedComponents separates stacked backing cards and multi-pill card from overlapping illustration', () => {
+  const w = 200;
+  const h = 150;
+  const buf = createBuffer(w, h, [255, 255, 255, 255]);
+
+  // Airplane above cards (grey body + orange tail) touching backing grey card
+  drawRect(buf, w, 50, 22, 110, 32, [215, 218, 224, 255]);
+  drawRect(buf, w, 46, 10, 24, 20, [249, 115, 22, 255]);
+
+  // Stacked grey backing card hugging black card and touching airplane belly
+  drawRect(buf, w, 30, 52, 115, 76, [188, 192, 198, 255]);
+
+  // Hero black UI card overlapping grey backing card
+  drawRect(buf, w, 40, 62, 128, 72, [28, 33, 39, 255]);
+  // Two substantial UI pills inside black card
+  drawRect(buf, w, 50, 96, 46, 22, [56, 62, 70, 255]);
+  drawRect(buf, w, 104, 96, 54, 22, [249, 115, 22, 255]);
+
+  const regions = scanConnectedComponents(buf, w, h, 36, 120);
+  // Must detect separate objects: Black Card, Airplane, Grey Backing Card, CONFIRMED pill, 5:45 PM pill (at least 4 distinct layers, NOT merged into one 130x120 block)
+  assert.ok(regions.length >= 4, `expected >= 4 separate regions, got ${regions.length}`);
+  const maxHeight = Math.max(...regions.map((r) => r.bbox.height));
+  assert.ok(
+    maxHeight < 110,
+    `airplane and cards must not merge into full-height blob (got maxHeight=${maxHeight})`
+  );
+});
+
+test('smartSelectAtPoint separates full seated person from adjacent bottom-edge table and laptop', () => {
+  const w = 220;
+  const h = 140;
+  const buf = createBuffer(w, h, [249, 245, 244, 255]);
+
+  // Seated person on the left (hair + face + white polo shirt + armchair + dark trousers)
+  drawRect(buf, w, 24, 14, 30, 14, [28, 24, 22, 255]);   // hair
+  drawRect(buf, w, 26, 26, 26, 20, [218, 166, 138, 255]); // face & neck
+  drawRect(buf, w, 12, 46, 62, 48, [232, 228, 232, 255]); // white polo shirt
+  drawRect(buf, w, 0, 74, 96, 66, [44, 40, 42, 255]);     // dark armchair + trousers touching bottom
+
+  // Horizontal dark table touching right corner of armchair and running under laptop on right
+  drawRect(buf, w, 92, 124, 118, 16, [30, 22, 18, 255]);
+  // Dark laptop sitting on table (with enclosed light screen cards inside it)
+  drawRect(buf, w, 124, 70, 72, 54, [32, 34, 38, 255]);
+  drawRect(buf, w, 132, 78, 56, 36, [210, 214, 220, 255]);
+
+  // Clicking on the white polo shirt must select the FULL person (hair to bottom) without merging laptop
+  const personSel = smartSelectAtPoint(buf, w, h, 40, 65, 38);
+  assert.ok(personSel !== null);
+  assert.ok(personSel.bbox.y <= 18, `expected top near hair <= 18, got ${personSel.bbox.y}`);
+  assert.ok(personSel.bbox.height >= 115, `expected full height >= 115, got ${personSel.bbox.height}`);
+  assert.ok(
+    personSel.bbox.x + personSel.bbox.width <= 125,
+    `person must NOT merge into laptop/table on the right (got right edge ${personSel.bbox.x + personSel.bbox.width})`
+  );
+
+  // Clicking on the laptop must select the laptop cleanly without swallowing the person
+  const laptopSel = smartSelectAtPoint(buf, w, h, 128, 86, 38);
+  assert.ok(laptopSel !== null);
+  assert.ok(
+    laptopSel.bbox.x >= 85,
+    `laptop must NOT swallow person on the left (got x=${laptopSel.bbox.x})`
+  );
+});

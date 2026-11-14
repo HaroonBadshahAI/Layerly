@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Crosshair,
   Eye,
@@ -15,6 +15,7 @@ import {
 import type { ExtractedLayer, PixelBox, SourceImageAsset } from '../types/layers';
 
 export type CanvasToolMode = 'smart-select' | 'manual-crop' | 'inspect';
+type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 interface CanvasWorkspaceProps {
   leftOpen: boolean;
@@ -29,7 +30,7 @@ interface CanvasWorkspaceProps {
   onSelectLayer: (id: string) => void;
   onSmartSelectClick: (pxX: number, pxY: number) => void;
   onManualBoxCreate: (bbox: PixelBox) => void;
-  onUpdateLayerBox: (id: string, bbox: PixelBox) => void;
+  onUpdateLayerBox: (id: string, bbox: PixelBox, commit?: boolean) => void;
   isProcessing: boolean;
   processingLabel: string;
   onStopAi: () => void;
@@ -41,6 +42,31 @@ const CATEGORY_COLORS: Record<ExtractedLayer['category'], string> = {
   shape: '#38BDF8',
   object: '#10B981',
 };
+
+const HANDLE_CURSORS: Record<ResizeHandle, string> = {
+  nw: 'nwse-resize',
+  n: 'ns-resize',
+  ne: 'nesw-resize',
+  e: 'ew-resize',
+  se: 'nwse-resize',
+  s: 'ns-resize',
+  sw: 'nesw-resize',
+  w: 'ew-resize',
+};
+
+const HANDLE_POSITIONS: Array<{
+  id: ResizeHandle;
+  style: React.CSSProperties;
+}> = [
+  { id: 'nw', style: { top: -5, left: -5 } },
+  { id: 'n', style: { top: -5, left: '50%', transform: 'translateX(-50%)' } },
+  { id: 'ne', style: { top: -5, right: -5 } },
+  { id: 'e', style: { top: '50%', right: -5, transform: 'translateY(-50%)' } },
+  { id: 'se', style: { bottom: -5, right: -5 } },
+  { id: 's', style: { bottom: -5, left: '50%', transform: 'translateX(-50%)' } },
+  { id: 'sw', style: { bottom: -5, left: -5 } },
+  { id: 'w', style: { top: '50%', left: -5, transform: 'translateY(-50%)' } },
+];
 
 export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   leftOpen,
@@ -68,12 +94,140 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
   const [clickPulse, setClickPulse] = useState<{ x: number; y: number } | null>(null);
-  const [movingBox, setMovingBox] = useState<{
+  const [activeInteraction, setActiveInteraction] = useState<{
+    kind: 'move' | 'resize';
     id: string;
+    handle?: ResizeHandle;
     startClientX: number;
     startClientY: number;
     origBox: PixelBox;
   } | null>(null);
+
+  const latestCallbacksRef = useRef({
+    onManualBoxCreate,
+    onUpdateLayerBox,
+  });
+  latestCallbacksRef.current = {
+    onManualBoxCreate,
+    onUpdateLayerBox,
+  };
+
+  const dragStartRef = useRef(dragStart);
+  dragStartRef.current = dragStart;
+  const dragCurrentRef = useRef(dragCurrent);
+  dragCurrentRef.current = dragCurrent;
+  const interactionRef = useRef(activeInteraction);
+  interactionRef.current = activeInteraction;
+
+  const computeImageCoords = (clientX: number, clientY: number): { x: number; y: number } => {
+    const el = stageRef.current;
+    if (!el || !sourceAsset) return { x: 0, y: 0 };
+    const rect = el.getBoundingClientRect();
+    const normX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    const normY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+    return {
+      x: Math.round(normX * sourceAsset.width),
+      y: Math.round(normY * sourceAsset.height),
+    };
+  };
+
+  const computeUpdatedBox = (
+    interaction: NonNullable<typeof activeInteraction>,
+    clientX: number,
+    clientY: number
+  ): PixelBox => {
+    const el = stageRef.current;
+    if (!el || !sourceAsset) return interaction.origBox;
+    const rect = el.getBoundingClientRect();
+    const scaleX = sourceAsset.width / Math.max(1, rect.width);
+    const scaleY = sourceAsset.height / Math.max(1, rect.height);
+    const dx = Math.round((clientX - interaction.startClientX) * scaleX);
+    const dy = Math.round((clientY - interaction.startClientY) * scaleY);
+    const orig = interaction.origBox;
+
+    if (interaction.kind === 'move') {
+      const nx = Math.max(0, Math.min(sourceAsset.width - orig.width, orig.x + dx));
+      const ny = Math.max(0, Math.min(sourceAsset.height - orig.height, orig.y + dy));
+      return { ...orig, x: nx, y: ny };
+    }
+
+    const minSize = 12;
+    let left = orig.x;
+    let top = orig.y;
+    let right = orig.x + orig.width;
+    let bottom = orig.y + orig.height;
+    const handle = interaction.handle ?? 'se';
+
+    if (handle.includes('w')) {
+      left = Math.max(0, Math.min(right - minSize, orig.x + dx));
+    }
+    if (handle.includes('e')) {
+      right = Math.min(sourceAsset.width, Math.max(left + minSize, orig.x + orig.width + dx));
+    }
+    if (handle.includes('n')) {
+      top = Math.max(0, Math.min(bottom - minSize, orig.y + dy));
+    }
+    if (handle.includes('s')) {
+      bottom = Math.min(sourceAsset.height, Math.max(top + minSize, orig.y + orig.height + dy));
+    }
+
+    return {
+      x: left,
+      y: top,
+      width: Math.max(minSize, right - left),
+      height: Math.max(minSize, bottom - top),
+    };
+  };
+
+  // Global window pointer tracking so Box Crop & Select/Move never cancel near or past canvas edges
+  const isDraggingMarquee = Boolean(dragStart);
+  const isDraggingBox = Boolean(activeInteraction);
+
+  useEffect(() => {
+    if (!isDraggingMarquee && !isDraggingBox) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (interactionRef.current) {
+        const nextBox = computeUpdatedBox(interactionRef.current, e.clientX, e.clientY);
+        latestCallbacksRef.current.onUpdateLayerBox(interactionRef.current.id, nextBox, false);
+        return;
+      }
+      if (dragStartRef.current) {
+        setDragCurrent(computeImageCoords(e.clientX, e.clientY));
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      if (interactionRef.current) {
+        const finalBox = computeUpdatedBox(interactionRef.current, e.clientX, e.clientY);
+        latestCallbacksRef.current.onUpdateLayerBox(interactionRef.current.id, finalBox, true);
+        setActiveInteraction(null);
+        return;
+      }
+      if (dragStartRef.current) {
+        const endPt = computeImageCoords(e.clientX, e.clientY);
+        const startPt = dragStartRef.current;
+        const x = Math.min(startPt.x, endPt.x);
+        const y = Math.min(startPt.y, endPt.y);
+        const width = Math.abs(endPt.x - startPt.x);
+        const height = Math.abs(endPt.y - startPt.y);
+        setDragStart(null);
+        setDragCurrent(null);
+        if (width >= 10 && height >= 10) {
+          latestCallbacksRef.current.onManualBoxCreate({ x, y, width, height });
+        }
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  });
 
   if (!sourceAsset) {
     return (
@@ -100,22 +254,29 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     );
   }
 
-  const getImageCoordinates = (clientX: number, clientY: number): { x: number; y: number } => {
-    const el = stageRef.current;
-    if (!el) return { x: 0, y: 0 };
-    const rect = el.getBoundingClientRect();
-    const normX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const normY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-    return {
-      x: Math.round(normX * sourceAsset.width),
-      y: Math.round(normY * sourceAsset.height),
-    };
+  const pickSmallestContainingLayer = (px: number, py: number): ExtractedLayer | null => {
+    const matches = layers.filter(
+      (l) =>
+        l.visible &&
+        px >= l.bbox.x &&
+        px <= l.bbox.x + l.bbox.width &&
+        py >= l.bbox.y &&
+        py <= l.bbox.y + l.bbox.height
+    );
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => {
+      const areaA = a.bbox.width * a.bbox.height;
+      const areaB = b.bbox.width * b.bbox.height;
+      if (Math.abs(areaA - areaB) > 250) return areaA - areaB;
+      return b.zIndex - a.zIndex;
+    });
+    return matches[0];
   };
 
-  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isProcessing) return;
     if (e.button !== 0) return;
-    const pt = getImageCoordinates(e.clientX, e.clientY);
+    const pt = computeImageCoords(e.clientX, e.clientY);
 
     if (toolMode === 'smart-select') {
       setClickPulse(pt);
@@ -125,55 +286,25 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
 
     if (toolMode === 'manual-crop') {
+      e.preventDefault();
       setDragStart(pt);
       setDragCurrent(pt);
-    }
-  };
-
-  const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (movingBox && stageRef.current) {
-      const rect = stageRef.current.getBoundingClientRect();
-      const scaleX = sourceAsset.width / rect.width;
-      const scaleY = sourceAsset.height / rect.height;
-      const dx = Math.round((e.clientX - movingBox.startClientX) * scaleX);
-      const dy = Math.round((e.clientY - movingBox.startClientY) * scaleY);
-      const nx = Math.max(
-        0,
-        Math.min(sourceAsset.width - movingBox.origBox.width, movingBox.origBox.x + dx)
-      );
-      const ny = Math.max(
-        0,
-        Math.min(sourceAsset.height - movingBox.origBox.height, movingBox.origBox.y + dy)
-      );
-      onUpdateLayerBox(movingBox.id, {
-        ...movingBox.origBox,
-        x: nx,
-        y: ny,
-      });
       return;
     }
 
-    if (toolMode === 'manual-crop' && dragStart) {
-      setDragCurrent(getImageCoordinates(e.clientX, e.clientY));
-    }
-  };
-
-  const handleStageMouseUp = () => {
-    if (movingBox) {
-      setMovingBox(null);
-      return;
-    }
-
-    if (toolMode === 'manual-crop' && dragStart && dragCurrent) {
-      const x = Math.min(dragStart.x, dragCurrent.x);
-      const y = Math.min(dragStart.y, dragCurrent.y);
-      const width = Math.abs(dragCurrent.x - dragStart.x);
-      const height = Math.abs(dragCurrent.y - dragStart.y);
-      if (width >= 14 && height >= 14) {
-        onManualBoxCreate({ x, y, width, height });
+    if (toolMode === 'inspect') {
+      const hit = pickSmallestContainingLayer(pt.x, pt.y);
+      if (hit) {
+        e.preventDefault();
+        onSelectLayer(hit.id);
+        setActiveInteraction({
+          kind: 'move',
+          id: hit.id,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          origBox: hit.bbox,
+        });
       }
-      setDragStart(null);
-      setDragCurrent(null);
     }
   };
 
@@ -188,6 +319,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       : null;
 
   const sortedLayers = [...layers].sort((a, b) => a.zIndex - b.zIndex);
+  const selectedLayer = layers.find((l) => l.id === selectedLayerId && l.visible) ?? null;
 
   return (
     <div className="flex-1 flex flex-col min-w-0 bg-[#090A0D] relative overflow-hidden">
@@ -342,8 +474,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             {toolMode === 'smart-select'
               ? 'Click any button, card, shape, or object to auto-isolate its transparent layer'
               : toolMode === 'manual-crop'
-              ? 'Drag a rectangle around any element to extract a transparent asset'
-              : 'Click a bounding box to inspect or drag to reposition'}
+              ? 'Drag a rectangle around any element to extract a clean transparent asset'
+              : 'Click a box to select, drag to move, or drag corner handles to resize'}
           </span>
         </div>
         <div className="font-mono text-zinc-500 whitespace-nowrap shrink-0">
@@ -356,16 +488,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         <div
           ref={stageRef}
           data-testid="interactive-canvas-stage"
-          onMouseDown={handleStageMouseDown}
-          onMouseMove={handleStageMouseMove}
-          onMouseUp={handleStageMouseUp}
-          onMouseLeave={() => {
-            if (movingBox) setMovingBox(null);
-            if (dragStart) {
-              setDragStart(null);
-              setDragCurrent(null);
-            }
-          }}
+          onPointerDown={handleStagePointerDown}
           style={{
             width:
               zoom <= 1
@@ -373,11 +496,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 : `${Math.round(780 * zoom)}px`,
             aspectRatio: `${sourceAsset.width} / ${sourceAsset.height}`,
             cursor:
-              toolMode === 'smart-select'
+              toolMode === 'smart-select' || toolMode === 'manual-crop'
                 ? 'crosshair'
-                : toolMode === 'manual-crop'
-                ? 'crosshair'
+                : activeInteraction?.kind === 'move'
+                ? 'grabbing'
                 : 'default',
+            touchAction: 'none',
           }}
           className="relative isolate select-none shadow-2xl border border-white/[0.12] rounded-lg overflow-hidden shrink-0 transition-transform duration-100"
         >
@@ -433,33 +557,46 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               <div
                 key={layer.id}
                 role="button"
-                tabIndex={0}
+                tabIndex={toolMode === 'inspect' ? 0 : -1}
                 aria-label={`Select layer ${layer.name}`}
-                onMouseEnter={() => setHoveredLayerId(layer.id)}
-                onMouseLeave={() => setHoveredLayerId(null)}
-                onMouseDown={(e) => {
-                  if (toolMode === 'inspect') {
-                    e.stopPropagation();
-                    onSelectLayer(layer.id);
-                    setMovingBox({
-                      id: layer.id,
-                      startClientX: e.clientX,
-                      startClientY: e.clientY,
-                      origBox: layer.bbox,
-                    });
-                  }
+                onMouseEnter={() => {
+                  if (toolMode === 'inspect') setHoveredLayerId(layer.id);
                 }}
-                onClick={(e) => {
-                  if (toolMode === 'inspect') {
-                    e.stopPropagation();
-                    onSelectLayer(layer.id);
-                  }
+                onMouseLeave={() => {
+                  if (hoveredLayerId === layer.id) setHoveredLayerId(null);
+                }}
+                onPointerDown={(e) => {
+                  if (toolMode !== 'inspect' || e.button !== 0) return;
+                  e.stopPropagation();
+                  e.preventDefault();
+                  const pt = computeImageCoords(e.clientX, e.clientY);
+                  const target = pickSmallestContainingLayer(pt.x, pt.y) ?? layer;
+                  onSelectLayer(target.id);
+                  setActiveInteraction({
+                    kind: 'move',
+                    id: target.id,
+                    startClientX: e.clientX,
+                    startClientY: e.clientY,
+                    origBox: target.bbox,
+                  });
                 }}
                 onKeyDown={(e) => {
+                  if (toolMode !== 'inspect') return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     onSelectLayer(layer.id);
+                    return;
                   }
+                  const step = e.shiftKey ? 10 : 2;
+                  let nx = layer.bbox.x;
+                  let ny = layer.bbox.y;
+                  if (e.key === 'ArrowLeft') nx = Math.max(0, nx - step);
+                  else if (e.key === 'ArrowRight') nx = Math.min(sourceAsset.width - layer.bbox.width, nx + step);
+                  else if (e.key === 'ArrowUp') ny = Math.max(0, ny - step);
+                  else if (e.key === 'ArrowDown') ny = Math.min(sourceAsset.height - layer.bbox.height, ny + step);
+                  else return;
+                  e.preventDefault();
+                  onUpdateLayerBox(layer.id, { ...layer.bbox, x: nx, y: ny }, true);
                 }}
                 style={{
                   left: `${leftPct}%`,
@@ -473,16 +610,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     ? 'rgba(255, 255, 255, 0.05)'
                     : 'transparent',
                   pointerEvents: toolMode === 'inspect' ? 'auto' : 'none',
-                  zIndex: isSelected ? 40 : 10 + layer.zIndex,
+                  cursor: toolMode === 'inspect' ? 'grab' : 'default',
+                  zIndex: 10 + layer.zIndex,
                 }}
                 className={`absolute border-[1.5px] transition-colors ${
-                  isSelected ? 'border-solid shadow-[0_0_0_1px_rgba(249,115,22,0.35)]' : 'border-dashed'
+                  isSelected ? 'border-solid shadow-[0_0_0_1px_rgba(249,115,22,0.45)]' : 'border-dashed'
                 }`}
               >
                 {(isSelected || isHovered) && (
                   <div
-                    style={{ backgroundColor: isSelected ? '#F97316' : color }}
-                    className="absolute -top-6 left-0 px-1.5 py-0.5 rounded text-[11px] font-medium text-zinc-950 whitespace-nowrap shadow-sm pointer-events-none"
+                    style={{
+                      backgroundColor: isSelected ? '#F97316' : color,
+                      top: topPct < 6 ? 4 : -24,
+                    }}
+                    className="absolute left-0 px-1.5 py-0.5 rounded text-[11px] font-medium text-zinc-950 whitespace-nowrap shadow-sm pointer-events-none z-50"
                   >
                     {layer.name} · {layer.shape}
                   </div>
@@ -490,6 +631,46 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               </div>
             );
           })}
+
+          {/* Selected Layer Resize Handles Overlay */}
+          {toolMode === 'inspect' && selectedLayer && (
+            <div
+              data-testid="selected-layer-handles"
+              style={{
+                left: `${(selectedLayer.bbox.x / sourceAsset.width) * 100}%`,
+                top: `${(selectedLayer.bbox.y / sourceAsset.height) * 100}%`,
+                width: `${(selectedLayer.bbox.width / sourceAsset.width) * 100}%`,
+                height: `${(selectedLayer.bbox.height / sourceAsset.height) * 100}%`,
+                zIndex: 55,
+              }}
+              className="absolute pointer-events-none border-[1.5px] border-orange-400"
+            >
+              {HANDLE_POSITIONS.map((h) => (
+                <div
+                  key={h.id}
+                  data-testid={`resize-handle-${h.id}`}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.stopPropagation();
+                    e.preventDefault();
+                    setActiveInteraction({
+                      kind: 'resize',
+                      handle: h.id,
+                      id: selectedLayer.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      origBox: selectedLayer.bbox,
+                    });
+                  }}
+                  style={{
+                    ...h.style,
+                    cursor: HANDLE_CURSORS[h.id],
+                  }}
+                  className="absolute w-2.5 h-2.5 rounded-sm bg-white border border-orange-500 shadow pointer-events-auto"
+                />
+              ))}
+            </div>
+          )}
 
           {/* Manual Marquee Box */}
           {marqueeBox && (
@@ -501,7 +682,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 height: `${(marqueeBox.height / sourceAsset.height) * 100}%`,
               }}
               className="absolute border-2 border-orange-400 bg-orange-500/15 z-50 pointer-events-none"
-            />
+            >
+              <div className="absolute -top-6 left-0 px-1.5 py-0.5 rounded bg-orange-500 text-[10px] font-mono font-semibold text-zinc-950 whitespace-nowrap">
+                {marqueeBox.width} × {marqueeBox.height}
+              </div>
+            </div>
           )}
 
           {/* Smart Select Click Pulse */}
@@ -537,3 +722,4 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     </div>
   );
 };
+

@@ -18,6 +18,7 @@ import {
   createShapesAndUiSampleUrl,
 } from './utils/presets';
 import {
+  analyzeManualCropBox,
   analyzeSourceToCodeSpec,
   downloadDataUrl,
   exportRemotionZipBundle,
@@ -304,13 +305,14 @@ export default function App() {
         } else {
           // Run deterministic shape & object scan for custom or Shapes & UI sample
           const detected = runLocalShapeScan(loaded, 38);
-          const scannedLayers = detected.map((reg, idx) =>
-            buildLayerFromSpec(
+          const scannedLayers = detected.map((reg, idx) => {
+            const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
+            return buildLayerFromSpec(
               loaded,
               {
-                name: `${
-                  reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)
-                } Layer ${idx + 1}`,
+                name: isObj
+                  ? `Object ${idx + 1} (${reg.shape})`
+                  : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)} Layer ${idx + 1}`,
                 category: reg.category,
                 shape: reg.shape,
                 bbox: reg.bbox,
@@ -318,16 +320,20 @@ export default function App() {
                 preset:
                   reg.shape === 'circle' || reg.shape === 'pill'
                     ? 'pop-spring'
+                    : isObj
+                    ? 'scale-fade'
                     : 'slide-up',
                 sourceMethod: 'shape-scan',
                 cleanup: {
-                  punchInteriorHoles: reg.shape === 'circle' || reg.shape === 'organic',
-                  preserveEnclosedChildren: reg.shape === 'rectangle' || reg.shape === 'square',
+                  seedPoint: reg.seedPoint,
+                  punchInteriorHoles: false,
+                  preserveEnclosedChildren: true,
+                  preserveMultiColorObject: isObj,
                 },
               },
               idx * 6
-            )
-          );
+            );
+          });
           setLayers(scannedLayers);
           setSelectedLayerId(scannedLayers[0]?.id ?? null);
         }
@@ -433,9 +439,9 @@ export default function App() {
               : 'slide-up',
           sourceMethod: 'shape-scan',
           cleanup: {
-            punchInteriorHoles: reg.shape === 'circle',
-            preserveEnclosedChildren:
-              reg.shape === 'rectangle' || reg.shape === 'square' || reg.shape === 'pill',
+            seedPoint: reg.seedPoint,
+            punchInteriorHoles: false,
+            preserveEnclosedChildren: true,
             preserveMultiColorObject: isObj,
           },
         },
@@ -824,17 +830,20 @@ export default function App() {
       return;
     }
 
+    const analysis = analyzeManualCropBox(loaded, bbox);
     const maxZ = layersRef.current.reduce((m, l) => Math.max(m, l.zIndex), 0);
+    const labelShape = analysis.shape.charAt(0).toUpperCase() + analysis.shape.slice(1);
     const created = buildLayerFromSpec(
       loaded,
       {
-        name: `Cropped Element ${layersRef.current.length + 1}`,
-        category: 'ui-element',
-        shape: 'rectangle',
+        name: `Cropped ${labelShape} ${layersRef.current.length + 1}`,
+        category: analysis.category,
+        shape: analysis.shape,
         bbox,
         zIndex: maxZ + 1,
-        preset: 'scale-fade',
+        preset: analysis.shape === 'circle' || analysis.shape === 'pill' ? 'pop-spring' : 'scale-fade',
         sourceMethod: 'manual-crop',
+        cleanup: analysis.cleanup,
       },
       layersRef.current.length * compConfig.staggerFrames
     );
@@ -842,11 +851,14 @@ export default function App() {
     setSelectedLayerId(created.id);
   };
 
-  const handleUpdateLayerBox = (id: string, bbox: PixelBox) => {
+  const handleUpdateLayerBox = (id: string, bbox: PixelBox, commit = true) => {
     const loaded = sourceCanvasRef.current;
     setLayers((prev) =>
       prev.map((layer) => {
         if (layer.id !== id) return layer;
+        if (!commit) {
+          return { ...layer, bbox };
+        }
         const previewDataUrl = loaded
           ? renderLayerTransparentPng(loaded, bbox, layer.cleanup)
           : layer.previewDataUrl;
@@ -854,6 +866,25 @@ export default function App() {
       })
     );
   };
+
+  const handleDownloadLayerPng = useCallback(
+    (layer: ExtractedLayer, indexHint?: number) => {
+      const loaded = sourceCanvasRef.current;
+      const url =
+        layer.previewDataUrl ||
+        (loaded ? renderLayerTransparentPng(loaded, layer.bbox, layer.cleanup) : '');
+      if (!url) {
+        setErrorBanner('Could not generate transparent PNG for this layer.');
+        return;
+      }
+      const idx =
+        typeof indexHint === 'number'
+          ? indexHint
+          : Math.max(0, layersRef.current.findIndex((l) => l.id === layer.id));
+      downloadDataUrl(url, sanitizeLayerFilename(layer.name, idx));
+    },
+    []
+  );
 
   const handleUpdateCleanup = (id: string, patch: Partial<CleanupOptions>) => {
     const loaded = sourceCanvasRef.current;
@@ -1125,53 +1156,53 @@ export default function App() {
   return (
     <div className="h-screen w-screen flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
       {/* Top Bar Contract: 3 zones separated by gap-8 on desktop */}
-      <header className="h-13 px-3 md:px-5 border-b border-white/[0.07] bg-[#0B0C10] flex items-center justify-between gap-2 md:gap-8 shrink-0">
+      <header className="h-13 px-2.5 sm:px-3 md:px-5 border-b border-white/[0.07] bg-[#0B0C10] flex items-center justify-between gap-1.5 sm:gap-3 md:gap-8 shrink-0">
         {/* Zone 1: Single text element wordmark */}
         <a
           href="/"
-          className="font-display text-base md:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          className="font-display text-sm sm:text-base md:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
         >
           LayerMotion
         </a>
 
         {/* Zone 2: Clean single-line workspace navigation */}
-        <nav className="flex items-center gap-2.5 sm:gap-5 md:gap-7 text-xs md:text-sm font-medium overflow-x-auto">
+        <nav className="flex items-center gap-2 sm:gap-5 md:gap-7 text-[11px] sm:text-xs md:text-sm font-medium min-w-0">
           <button
             type="button"
             onClick={() => setWorkspaceMode('canvas')}
-            className={`flex items-center gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1 sm:gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'canvas'
                 ? 'border-orange-500 text-white'
                 : 'border-transparent text-zinc-400 hover:text-zinc-100'
             }`}
           >
-            <Layers className="w-3.5 h-3.5 md:w-4 md:h-4" />
+            <Layers className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
             <span>Scan</span>
             <span className="hidden sm:inline">&amp; Crop</span>
           </button>
           <button
             type="button"
             onClick={() => setWorkspaceMode('remotion')}
-            className={`flex items-center gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1 sm:gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'remotion'
                 ? 'border-orange-500 text-white'
                 : 'border-transparent text-zinc-400 hover:text-zinc-100'
             }`}
           >
-            <Play className="w-3.5 h-3.5 md:w-4 md:h-4" />
+            <Play className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
             <span>Remotion</span>
             <span className="hidden sm:inline">Stage</span>
           </button>
           <button
             type="button"
             onClick={() => setWorkspaceMode('code')}
-            className={`flex items-center gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex items-center gap-1 sm:gap-1.5 py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               workspaceMode === 'code'
                 ? 'border-orange-500 text-white'
                 : 'border-transparent text-zinc-400 hover:text-zinc-100'
             }`}
           >
-            <Code2 className="w-3.5 h-3.5 md:w-4 md:h-4" />
+            <Code2 className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
             <span className="sm:hidden">Code</span>
             <span className="hidden sm:inline">Image → Code</span>
           </button>
@@ -1182,9 +1213,9 @@ export default function App() {
           <button
             type="button"
             onClick={() => setExportModalOpen(true)}
-            className="flex items-center gap-1.5 md:gap-2 px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-zinc-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1 sm:gap-1.5 md:gap-2 px-2.5 sm:px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-zinc-950 font-semibold text-[11px] sm:text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-3.5 h-3.5 shrink-0" />
             <span>Export</span>
             <span className="hidden sm:inline">Layer Pack</span>
           </button>
@@ -1395,14 +1426,7 @@ export default function App() {
             }
             onAiRefineLayer={(id) => void handleAiRefineLayer(id)}
             onStopAi={handleStopAi}
-            onDownloadLayerPng={(layer) => {
-              if (!layer.previewDataUrl) return;
-              const idx = layers.findIndex((l) => l.id === layer.id);
-              downloadDataUrl(
-                layer.previewDataUrl,
-                sanitizeLayerFilename(layer.name, Math.max(0, idx))
-              );
-            }}
+            onDownloadLayerPng={(layer) => handleDownloadLayerPng(layer)}
             isRefining={isRefining}
             refinementNote={refinementNote}
           />
@@ -1414,14 +1438,7 @@ export default function App() {
         onClose={() => setExportModalOpen(false)}
         layers={layers}
         config={compConfig}
-        onDownloadSingle={(layer, index) => {
-          if (layer.previewDataUrl) {
-            downloadDataUrl(
-              layer.previewDataUrl,
-              sanitizeLayerFilename(layer.name, index)
-            );
-          }
-        }}
+        onDownloadSingle={(layer, index) => handleDownloadLayerPng(layer, index)}
         onDownloadZipBundle={() =>
           exportRemotionZipBundle(
             layers,
