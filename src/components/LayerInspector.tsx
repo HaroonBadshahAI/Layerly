@@ -1,5 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Lock, PanelRightClose, Sparkles, SquareX, Unlock, Wand2, X } from 'lucide-react';
+import {
+  AlignHorizontalJustifyCenter,
+  AlignHorizontalJustifyEnd,
+  AlignHorizontalJustifyStart,
+  AlignVerticalJustifyCenter,
+  AlignVerticalJustifyEnd,
+  AlignVerticalJustifyStart,
+  Download,
+  Lock,
+  PanelRightClose,
+  Sparkles,
+  SquareX,
+  Unlock,
+  Wand2,
+  X,
+} from 'lucide-react';
 import type {
   CleanupOptions,
   ExitEffect,
@@ -8,6 +23,7 @@ import type {
   MotionConfig,
   MotionPreset,
 } from '../types/layers';
+import type { AlignOperation } from '../utils/canvasGuides';
 
 interface LayerInspectorProps {
   isOpen: boolean;
@@ -20,6 +36,7 @@ interface LayerInspectorProps {
     patch: Partial<Pick<ExtractedLayer, 'name' | 'category' | 'shape'>>
   ) => void;
   onToggleLock?: (id: string) => void;
+  onAlignLayer?: (id: string, op: AlignOperation) => void;
   onUpdateCleanup: (id: string, patch: Partial<CleanupOptions>) => void;
   onUpdateMotion: (id: string, patch: Partial<MotionConfig>) => void;
   onAiRefineLayer: (id: string) => void;
@@ -67,6 +84,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
   layer,
   onUpdateLayerMeta,
   onToggleLock,
+  onAlignLayer,
   onUpdateCleanup,
   onUpdateMotion,
   onAiRefineLayer,
@@ -228,6 +246,37 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               </button>
             )}
           </div>
+
+          {onAlignLayer && (
+            <div
+              role="group"
+              aria-label="Align layer to canvas"
+              className="grid grid-cols-6 gap-1 pt-0.5"
+            >
+              {(
+                [
+                  { op: 'left', label: 'Align left edge', Icon: AlignHorizontalJustifyStart },
+                  { op: 'center-x', label: 'Center horizontally', Icon: AlignHorizontalJustifyCenter },
+                  { op: 'right', label: 'Align right edge', Icon: AlignHorizontalJustifyEnd },
+                  { op: 'top', label: 'Align top edge', Icon: AlignVerticalJustifyStart },
+                  { op: 'center-y', label: 'Center vertically', Icon: AlignVerticalJustifyCenter },
+                  { op: 'bottom', label: 'Align bottom edge', Icon: AlignVerticalJustifyEnd },
+                ] as const
+              ).map(({ op, label, Icon }) => (
+                <button
+                  key={op}
+                  type="button"
+                  disabled={layer.locked}
+                  onClick={() => onAlignLayer(layer.id, op)}
+                  aria-label={label}
+                  title={label}
+                  className="flex items-center justify-center py-1.5 rounded-md bg-zinc-50 hover:bg-zinc-200/80 dark:bg-[#151820] dark:hover:bg-[#1E222D] text-zinc-600 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white border border-zinc-200/80 dark:border-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <button

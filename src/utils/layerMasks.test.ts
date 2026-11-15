@@ -526,4 +526,35 @@ test('computeSmartBrushSelection prunes tiny disconnected rag specks away from s
   assert.equal(sel[60 * w + 12], 0);
 });
 
+test('applyLayerMasksToRgba applies soft erasedFeather falloff along erasedMask edge while keeping erased center alpha 0', () => {
+  const w = 30;
+  const h = 30;
+  const crop = makeSolidImage(w, h, 37, 99, 235);
+
+  const erasedFull = new Uint8Array(w * h);
+  for (let y = 10; y < 20; y++) {
+    for (let x = 10; x < 20; x++) {
+      erasedFull[y * w + x] = 1;
+    }
+  }
+  const erasedMask = createMaskRegionFromFullMask(erasedFull, w, h)!;
+
+  const softened = applyLayerMasksToRgba({
+    cleanedCropRgba: crop,
+    sourceCropRgba: crop,
+    bbox: { x: 0, y: 0, width: w, height: h },
+    erasedMask,
+    erasedFeather: 2,
+  });
+
+  // Erased interior stays strictly 0
+  assert.equal(softened[(15 * w + 15) * 4 + 3], 0);
+  // Pixel 1px adjacent to erased border (x=9, y=15) gets partial feathered alpha in (0, 255)
+  const rimAlpha = softened[(15 * w + 9) * 4 + 3];
+  assert.ok(rimAlpha > 0 && rimAlpha < 255, `expected feathered rim alpha in (0,255), got ${rimAlpha}`);
+  // Pixel far outside erased region (x=2, y=15) remains full 255
+  assert.equal(softened[(15 * w + 2) * 4 + 3], 255);
+});
+
+
 

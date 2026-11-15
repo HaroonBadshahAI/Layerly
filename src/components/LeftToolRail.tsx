@@ -1,13 +1,17 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Combine,
+  Copy,
   Eye,
   EyeOff,
+  FolderOpen,
   ImagePlus,
   Lock,
   PanelLeftClose,
   RotateCcw,
+  Save,
   ScanSearch,
   Shapes,
   Sparkles,
@@ -17,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ExtractedLayer, ScanFilterMode, SourceImageAsset } from '../types/layers';
+import type { SavedProjectSummary } from '../utils/projectStorage';
 
 interface LeftToolRailProps {
   isOpen: boolean;
@@ -35,12 +40,20 @@ interface LeftToolRailProps {
   isProcessing: boolean;
   layers: ExtractedLayer[];
   selectedLayerId: string | null;
-  onSelectLayer: (id: string) => void;
+  selectedLayerIds: string[];
+  onSelectLayer: (id: string, additive?: boolean) => void;
   onToggleVisibility: (id: string) => void;
   onToggleLock: (id: string) => void;
   onMoveLayerZ: (id: string, direction: 'up' | 'down') => void;
+  onDuplicateLayer: (id: string) => void;
+  onMergeSelectedLayers: () => void;
+  onDeleteSelectedLayers: () => void;
   onDeleteLayer: (id: string) => void;
   onClearAllLayers: () => void;
+  savedProjects: SavedProjectSummary[];
+  onSaveProjectSnapshot: (name: string) => Promise<void>;
+  onLoadSavedProject: (id: string) => Promise<void>;
+  onDeleteSavedProject: (id: string) => Promise<void>;
 }
 
 const CATEGORY_LABELS: Record<ExtractedLayer['category'], string> = {
@@ -66,18 +79,40 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   isProcessing,
   layers,
   selectedLayerId,
+  selectedLayerIds,
   onSelectLayer,
   onToggleVisibility,
   onToggleLock,
   onMoveLayerZ,
+  onDuplicateLayer,
+  onMergeSelectedLayers,
+  onDeleteSelectedLayers,
   onDeleteLayer,
   onClearAllLayers,
+  savedProjects,
+  onSaveProjectSnapshot,
+  onLoadSavedProject,
+  onDeleteSavedProject,
 }) => {
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [projectsOpen, setProjectsOpen] = useState(false);
+  const [projectNameDraft, setProjectNameDraft] = useState('');
+  const [isSavingProject, setIsSavingProject] = useState(false);
+
+  useEffect(() => {
+    if (projectsOpen && !projectNameDraft && sourceAsset?.name) {
+      setProjectNameDraft(sourceAsset.name);
+    }
+  }, [projectsOpen, projectNameDraft, sourceAsset?.name]);
+
   const sortedTopDown = [...layers].sort((a, b) => b.zIndex - a.zIndex);
   const parentIds = new Set(
     layers.map((l) => l.parentLayerId).filter((id): id is string => Boolean(id))
   );
+  const multiSelectedSet = new Set(selectedLayerIds);
+  const mergeableCount = layers.filter(
+    (l) => multiSelectedSet.has(l.id) && !l.isParentBase
+  ).length;
 
   if (!isOpen) return null;
 
@@ -102,11 +137,24 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
         </button>
       </div>
 
-      {/* Source Input */}
+      {/* Source Input & Projects */}
       <div className="p-3.5 border-b border-zinc-200 dark:border-white/[0.06] space-y-2">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Source Image</h2>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setProjectsOpen((v) => !v)}
+              aria-expanded={projectsOpen}
+              className={`flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                projectsOpen
+                  ? 'text-orange-600 dark:text-orange-400'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+              }`}
+            >
+              <FolderOpen className="w-3 h-3" />
+              <span>Projects{savedProjects.length > 0 ? ` (${savedProjects.length})` : ''}</span>
+            </button>
             {isCustomSource && (
               <button
                 type="button"
@@ -121,10 +169,10 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-1.5 text-xs font-medium text-orange-600 dark:text-orange-400 hover:text-orange-500 dark:hover:text-orange-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="flex items-center gap-1 text-xs font-medium text-orange-600 dark:text-orange-400 hover:text-orange-500 dark:hover:text-orange-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ImagePlus className="w-3.5 h-3.5" />
-              Upload Image
+              Upload
             </button>
           </div>
           <input
@@ -149,6 +197,81 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
             <span className="text-[11px] font-mono text-zinc-500 shrink-0">
               {sourceAsset.width}×{sourceAsset.height}
             </span>
+          </div>
+        )}
+
+        {projectsOpen && (
+          <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-[#13161D] border border-zinc-200 dark:border-white/[0.08] space-y-2">
+            <form
+              className="flex items-center gap-1.5"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!sourceAsset || isSavingProject) return;
+                setIsSavingProject(true);
+                try {
+                  await onSaveProjectSnapshot(projectNameDraft.trim() || sourceAsset.name);
+                  setProjectNameDraft('');
+                } finally {
+                  setIsSavingProject(false);
+                }
+              }}
+            >
+              <input
+                type="text"
+                aria-label="Snapshot name"
+                placeholder="Snapshot name..."
+                value={projectNameDraft}
+                onChange={(e) => setProjectNameDraft(e.target.value)}
+                className="flex-1 min-w-0 px-2 py-1 rounded-md bg-white dark:bg-[#0E1014] border border-zinc-200 dark:border-white/[0.08] text-xs text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!sourceAsset || isSavingProject}
+                className="flex items-center gap-1 px-2 py-1 rounded-md bg-orange-500 hover:bg-orange-400 disabled:opacity-45 text-zinc-950 font-semibold text-[11px] whitespace-nowrap cursor-pointer"
+              >
+                <Save className="w-3 h-3" />
+                Save
+              </button>
+            </form>
+
+            {savedProjects.length === 0 ? (
+              <p className="text-[11px] text-zinc-500 text-center py-1.5">
+                No saved snapshots yet.
+              </p>
+            ) : (
+              <div className="max-h-36 overflow-y-auto space-y-1">
+                {savedProjects.map((proj) => (
+                  <div
+                    key={proj.id}
+                    className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md bg-white dark:bg-[#0E1014] border border-zinc-200/80 dark:border-white/[0.05] hover:border-orange-500/40"
+                  >
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await onLoadSavedProject(proj.id);
+                        setProjectsOpen(false);
+                      }}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <div className="text-[11px] font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                        {proj.name}
+                      </div>
+                      <div className="text-[10px] font-mono text-zinc-500 truncate">
+                        {proj.layerCount} layers · {proj.sourceWidth}×{proj.sourceHeight}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteSavedProject(proj.id)}
+                      aria-label={`Delete project ${proj.name}`}
+                      className="p-1 text-zinc-400 hover:text-rose-500 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -264,6 +387,34 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
           )}
         </div>
 
+        {selectedLayerIds.length >= 2 && (
+          <div className="px-3 py-1.5 border-b border-zinc-200/80 dark:border-white/[0.06] bg-orange-500/8 dark:bg-orange-500/10 flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-200 font-mono">
+              {selectedLayerIds.length} selected
+            </span>
+            <div className="flex items-center gap-1.5">
+              {mergeableCount >= 2 && (
+                <button
+                  type="button"
+                  onClick={onMergeSelectedLayers}
+                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-orange-500 hover:bg-orange-400 text-zinc-950 font-semibold text-[11px] cursor-pointer"
+                >
+                  <Combine className="w-3 h-3" />
+                  Merge ({mergeableCount})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onDeleteSelectedLayers}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600/15 hover:bg-rose-600/25 text-rose-700 dark:text-rose-300 font-medium text-[11px] cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                Delete ({selectedLayerIds.length})
+              </button>
+            </div>
+          </div>
+        )}
+
         {sortedTopDown.length === 0 ? (
           <div className="p-6 text-center text-xs text-zinc-500 space-y-2">
             <ScanSearch className="w-6 h-6 mx-auto text-zinc-400 dark:text-zinc-600" />
@@ -274,7 +425,8 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
         ) : (
           <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
             {sortedTopDown.map((layer) => {
-              const isSelected = layer.id === selectedLayerId;
+              const isPrimary = layer.id === selectedLayerId;
+              const isMultiSelected = multiSelectedSet.has(layer.id);
               const isParent = Boolean(layer.isParentBase) || parentIds.has(layer.id);
               const roleLabel = isParent
                 ? 'Parent'
@@ -286,14 +438,16 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                 <div
                   key={layer.id}
                   className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg transition-colors ${
-                    isSelected
-                      ? 'bg-orange-500/12 dark:bg-white/[0.08]'
+                    isPrimary
+                      ? 'bg-orange-500/15 dark:bg-white/[0.1] ring-1 ring-orange-500/40'
+                      : isMultiSelected
+                      ? 'bg-orange-500/8 dark:bg-orange-500/15 ring-1 ring-orange-500/25'
                       : 'hover:bg-zinc-100 dark:hover:bg-white/[0.04]'
                   }`}
                 >
                   <button
                     type="button"
-                    onClick={() => onSelectLayer(layer.id)}
+                    onClick={(e) => onSelectLayer(layer.id, e.shiftKey || e.metaKey || e.ctrlKey)}
                     className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
                   >
                     <div className="w-7 h-7 rounded-md checkerboard-bg border border-zinc-200 dark:border-white/[0.06] flex items-center justify-center shrink-0 overflow-hidden p-0.5">
@@ -332,12 +486,21 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                   </button>
 
                   <div
-                    className={`flex items-center shrink-0 transition-opacity ${
-                      isSelected || layer.locked
-                        ? 'opacity-100'
-                        : 'opacity-40 sm:opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                    className={`items-center shrink-0 transition-opacity ${
+                      isPrimary || isMultiSelected || layer.locked
+                        ? 'flex'
+                        : 'flex sm:hidden group-hover:flex group-focus-within:flex'
                     }`}
                   >
+                    <button
+                      type="button"
+                      onClick={() => onDuplicateLayer(layer.id)}
+                      aria-label={`Duplicate ${layer.name}`}
+                      title="Duplicate layer (Ctrl+D)"
+                      className="p-0.5 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 rounded cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => onToggleLock(layer.id)}

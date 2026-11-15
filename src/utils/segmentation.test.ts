@@ -490,6 +490,11 @@ test('analyzeLayersToCodeSpec and generateRealCodeFromSpec convert graphic layer
   const tailwindCode = generateRealCodeFromSpec(spec, 'react-tailwind');
   assert.ok(tailwindCode.includes('ConvertedGraphicView'));
   assert.ok(tailwindCode.includes('<svg'));
+
+  const cssHtmlCode = generateRealCodeFromSpec(spec, 'css-keyframes');
+  assert.ok(cssHtmlCode.includes('<!doctype html>'));
+  assert.ok(cssHtmlCode.includes('@keyframes lm-pop-in'));
+  assert.ok(cssHtmlCode.includes('<div class="lm-scene">'));
 });
 
 test('smartSelectAtPoint and applyTransparentCleanup preserve shaded off-white parts separated by dark outline on white backdrop', () => {

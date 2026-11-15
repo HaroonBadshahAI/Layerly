@@ -34,6 +34,7 @@ export function computeLayerRenderKey(
     c.tolerance,
     c.edgeFeather,
     Math.round(c.maskExpand ?? 0),
+    Math.round(c.erasedFeather ?? 0),
     c.punchInteriorHoles ? 1 : 0,
     c.preserveEnclosedChildren ? 1 : 0,
     c.defringe ? 1 : 0,

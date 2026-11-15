@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  createSavedProjectEntry,
+  isValidSavedProjectEntry,
   isValidSavedWorkspaceRecord,
   serializeWorkspaceRecord,
   stripLayerPreview,
@@ -128,3 +130,37 @@ test('isValidSavedWorkspaceRecord rejects malformed or wrong-version payloads', 
     false
   );
 });
+
+test('createSavedProjectEntry builds validated SavedProjectEntry snapshots and rejects malformed entries', () => {
+  const rec = serializeWorkspaceRecord({
+    activeSampleId: 'sample-1',
+    sourceName: 'Demo Scene',
+    sourceWidth: 1280,
+    sourceHeight: 720,
+    sourceUrl: '/assets/sample.png',
+    layers: [sampleLayer],
+    selectedLayerId: 'layer-1',
+    compConfig: sampleCompConfig,
+    activeSelectionMask: null,
+    codeTheme: 'clean-ui',
+    codeFormat: 'remotion-tsx',
+    updatedAt: 1700000001000,
+  });
+
+  const entry = createSavedProjectEntry({
+    id: 'proj-1',
+    name: '  Demo Snapshot  ',
+    record: rec,
+  });
+
+  assert.equal(entry.id, 'proj-1');
+  assert.equal(entry.name, 'Demo Snapshot');
+  assert.equal(entry.layerCount, 1);
+  assert.equal(entry.sourceWidth, 1280);
+  assert.equal(entry.sourceHeight, 720);
+  assert.equal(isValidSavedProjectEntry(entry), true);
+
+  assert.equal(isValidSavedProjectEntry({ ...entry, id: '' }), false);
+  assert.equal(isValidSavedProjectEntry({ ...entry, record: { version: 99 } }), false);
+});
+

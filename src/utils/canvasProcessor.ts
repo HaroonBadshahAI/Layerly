@@ -178,6 +178,7 @@ export function renderLayerRgbaBuffer(
         edgeFeather: cleanup.edgeFeather,
         defringe: cleanup.defringe,
         maskExpand: cleanup.maskExpand,
+        erasedFeather: cleanup.erasedFeather,
       })
     : cleanedPixels;
 

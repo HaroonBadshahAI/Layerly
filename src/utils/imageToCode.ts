@@ -14,7 +14,7 @@ import {
   type RgbaBuffer,
 } from './segmentation';
 
-export type CodeOutputFormat = 'remotion-tsx' | 'react-tailwind';
+export type CodeOutputFormat = 'remotion-tsx' | 'react-tailwind' | 'css-keyframes';
 
 function rgbToHex(r: number, g: number, b: number): string {
   const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
@@ -568,6 +568,106 @@ ${jsxElements}
     </div>
   );
 };
+`;
+  }
+
+  if (format === 'css-keyframes') {
+    const htmlLayers = spec.elements
+      .map((el, idx) => {
+        const leftPct = ((el.bbox.x / Math.max(1, spec.width)) * 100).toFixed(2);
+        const topPct = ((el.bbox.y / Math.max(1, spec.height)) * 100).toFixed(2);
+        const widthPct = ((el.bbox.width / Math.max(1, spec.width)) * 100).toFixed(2);
+        const heightPct = ((el.bbox.height / Math.max(1, spec.height)) * 100).toFixed(2);
+        const delaySec = (el.startFrame / Math.max(1, spec.fps)).toFixed(2);
+        const animName =
+          el.preset === 'slide-up'
+            ? 'lm-slide-up'
+            : el.preset === 'slide-left'
+            ? 'lm-slide-left'
+            : el.preset === 'fly-diagonal'
+            ? 'lm-fly-diag'
+            : 'lm-pop-in';
+        const svgContent =
+          el.vectorPaths.length > 0
+            ? `<svg viewBox="${el.svgViewBox ?? `0 0 ${Math.round(el.bbox.width)} ${Math.round(el.bbox.height)}`}" width="100%" height="100%">\n${el.vectorPaths
+                .map(
+                  (vp) =>
+                    `      <path d="${vp.d}" fill="${
+                      spec.theme === 'blueprint' ? 'transparent' : vp.fill
+                    }" stroke="${
+                      spec.theme === 'blueprint' ? '#38BDF8' : 'none'
+                    }" stroke-width="${themeStyles.strokeWidth}" />`
+                )
+                .join('\n')}\n    </svg>`
+            : '';
+
+        const radius =
+          el.renderKind === 'circle' || el.renderKind === 'pill'
+            ? '9999px'
+            : `${el.borderRadiusPx}px`;
+
+        const bg =
+          el.renderKind === 'svg-vector' && el.vectorPaths.length > 0
+            ? 'transparent'
+            : spec.theme === 'blueprint'
+            ? 'transparent'
+            : el.primaryColor;
+
+        const border =
+          spec.theme === 'blueprint' && el.renderKind !== 'svg-vector'
+            ? '2px solid #38BDF8'
+            : 'none';
+
+        return `  <!-- ${idx + 1}. ${el.name} -->
+  <div class="lm-layer" style="left:${leftPct}%;top:${topPct}%;width:${widthPct}%;height:${heightPct}%;z-index:${el.zIndex};background:${bg};border:${border};border-radius:${radius};box-shadow:${el.vectorPaths.length === 0 ? themeStyles.shadow : 'none'};animation:${animName} 0.55s cubic-bezier(0.22,1,0.36,1) ${delaySec}s both;">
+    ${svgContent}
+  </div>`;
+      })
+      .join('\n');
+
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<style>
+  .lm-scene {
+    position: relative;
+    width: 100%;
+    max-width: ${spec.width}px;
+    aspect-ratio: ${spec.width} / ${spec.height};
+    background: ${spec.backgroundColor};
+    overflow: hidden;
+    border-radius: 12px;
+  }
+  .lm-layer {
+    position: absolute;
+    overflow: hidden;
+    will-change: transform, opacity;
+  }
+  @keyframes lm-pop-in {
+    from { opacity: 0; transform: scale(0.78); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  @keyframes lm-slide-up {
+    from { opacity: 0; transform: translate3d(0, 48px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  @keyframes lm-slide-left {
+    from { opacity: 0; transform: translate3d(56px, 0, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  @keyframes lm-fly-diag {
+    from { opacity: 0; transform: translate3d(-120px, 48px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+</style>
+</head>
+<body>
+<div class="lm-scene">
+${htmlLayers}
+</div>
+</body>
+</html>
 `;
   }
 

@@ -23,6 +23,7 @@ import type {
   SourceImageAsset,
 } from '../types/layers';
 import { decodeMaskRegionIntoBox } from '../utils/layerMasks';
+import { computeSnapBox, type SnapGuide } from '../utils/canvasGuides';
 
 export type CanvasToolMode =
   | 'smart-select'
@@ -63,7 +64,8 @@ interface CanvasWorkspaceProps {
   onLayerEraseCommit: (
     layerId: string,
     strokePoints: Array<{ x: number; y: number }>,
-    eraserSize: number
+    eraserSize: number,
+    erasedFeather: number
   ) => void;
   onLockedLayerAttempt?: (layerName: string) => void;
   isProcessing: boolean;
@@ -133,10 +135,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onUploadClick,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [zoom, setZoom] = useState<number>(1);
-  const [viewMode, setViewMode] = useState<'source' | 'isolated'>('source');
+  const [viewMode, setViewMode] = useState<'source' | 'isolated' | 'matte'>('source');
   const [hoveredLayerId, setHoveredLayerId] = useState<string | null>(null);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
@@ -146,11 +149,22 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [brushSize, setBrushSize] = useState<number>(28);
   const [autoCompleteObject, setAutoCompleteObject] = useState<boolean>(true);
   const [eraserSize, setEraserSize] = useState<number>(24);
+  const [eraserFeather, setEraserFeather] = useState<number>(0);
   const [dimOtherLayers, setDimOtherLayers] = useState<boolean>(true);
   const [cursorImgPos, setCursorImgPos] = useState<{ x: number; y: number } | null>(null);
   const [isBrushDragging, setIsBrushDragging] = useState<boolean>(false);
   const [isErasingDragging, setIsErasingDragging] = useState<boolean>(false);
   const [strokeDrawTick, setStrokeDrawTick] = useState<number>(0);
+  const [spaceHeld, setSpaceHeld] = useState<boolean>(false);
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
+
+  const panOriginRef = useRef<{
+    clientX: number;
+    clientY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
 
   const [activeInteraction, setActiveInteraction] = useState<{
     kind: 'move' | 'resize';
@@ -192,10 +206,76 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   // Automatically show the cutouts composite when switching to Eraser so
   // erased pixels and parent-layer restoration are immediately visible.
   useEffect(() => {
-    if (toolMode === 'eraser') {
+    if (toolMode === 'eraser' && viewMode === 'source') {
       setViewMode('isolated');
     }
-  }, [toolMode]);
+  }, [toolMode, viewMode]);
+
+  useEffect(() => {
+    const active = layers.find((l) => l.id === selectedLayerId);
+    if (active) {
+      setEraserFeather(active.cleanup.erasedFeather ?? 0);
+    }
+  }, [selectedLayerId, layers]);
+
+  // Spacebar hold for hand panning + pan pointer listeners
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.tagName === 'BUTTON' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setSpaceHeld(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setSpaceHeld(false);
+      }
+    };
+    const onBlur = () => {
+      setSpaceHeld(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isPanning) return;
+    const onMove = (e: PointerEvent) => {
+      const origin = panOriginRef.current;
+      const vp = viewportRef.current;
+      if (!origin || !vp) return;
+      vp.scrollLeft = origin.scrollLeft - (e.clientX - origin.clientX);
+      vp.scrollTop = origin.scrollTop - (e.clientY - origin.clientY);
+    };
+    const onUp = () => {
+      panOriginRef.current = null;
+      setIsPanning(false);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [isPanning]);
 
   // Enter extracts and Escape clears an active Smart Brush selection
   useEffect(() => {
@@ -238,10 +318,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const computeUpdatedBox = (
     interaction: NonNullable<typeof activeInteraction>,
     clientX: number,
-    clientY: number
-  ): PixelBox => {
+    clientY: number,
+    altKey = false
+  ): { box: PixelBox; guides: SnapGuide[] } => {
     const el = stageRef.current;
-    if (!el || !sourceAsset) return interaction.origBox;
+    if (!el || !sourceAsset) return { box: interaction.origBox, guides: [] };
     const rect = el.getBoundingClientRect();
     const scaleX = sourceAsset.width / Math.max(1, rect.width);
     const scaleY = sourceAsset.height / Math.max(1, rect.height);
@@ -252,7 +333,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (interaction.kind === 'move') {
       const nx = Math.max(0, Math.min(sourceAsset.width - orig.width, orig.x + dx));
       const ny = Math.max(0, Math.min(sourceAsset.height - orig.height, orig.y + dy));
-      return { ...orig, x: nx, y: ny };
+      const rawBox = { ...orig, x: nx, y: ny };
+      const otherBoxes = layers
+        .filter((l) => l.visible && l.id !== interaction.id && !l.isParentBase)
+        .map((l) => l.bbox);
+      const snapped = computeSnapBox({
+        box: rawBox,
+        otherBoxes,
+        canvasWidth: sourceAsset.width,
+        canvasHeight: sourceAsset.height,
+        thresholdPx: 6,
+        disabled: altKey,
+      });
+      return { box: snapped.snappedBox, guides: snapped.guides };
     }
 
     const minSize = 12;
@@ -276,10 +369,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
 
     return {
-      x: left,
-      y: top,
-      width: Math.max(minSize, right - left),
-      height: Math.max(minSize, bottom - top),
+      box: {
+        x: left,
+        y: top,
+        width: Math.max(minSize, right - left),
+        height: Math.max(minSize, bottom - top),
+      },
+      guides: [],
     };
   };
 
@@ -293,8 +389,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
     const handlePointerMove = (e: PointerEvent) => {
       if (interactionRef.current) {
-        const nextBox = computeUpdatedBox(interactionRef.current, e.clientX, e.clientY);
-        latestCallbacksRef.current.onUpdateLayerBox(interactionRef.current.id, nextBox, false);
+        const res = computeUpdatedBox(interactionRef.current, e.clientX, e.clientY, e.altKey);
+        setSnapGuides(res.guides);
+        latestCallbacksRef.current.onUpdateLayerBox(interactionRef.current.id, res.box, false);
         return;
       }
       if (dragStartRef.current) {
@@ -326,8 +423,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
     const handlePointerUp = (e: PointerEvent) => {
       if (interactionRef.current) {
-        const finalBox = computeUpdatedBox(interactionRef.current, e.clientX, e.clientY);
-        latestCallbacksRef.current.onUpdateLayerBox(interactionRef.current.id, finalBox, true);
+        const res = computeUpdatedBox(interactionRef.current, e.clientX, e.clientY, e.altKey);
+        setSnapGuides([]);
+        latestCallbacksRef.current.onUpdateLayerBox(interactionRef.current.id, res.box, true);
         setActiveInteraction(null);
         return;
       }
@@ -369,7 +467,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           latestCallbacksRef.current.onLayerEraseCommit(
             activeErase.layerId,
             activeErase.points,
-            eraserSize
+            eraserSize,
+            eraserFeather
           );
         }
       }
@@ -392,6 +491,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     brushSize,
     autoCompleteObject,
     eraserSize,
+    eraserFeather,
   ]);
 
   // Render Smart Brush active mask, live brush/eraser stroke preview, and brush cursor ring
@@ -836,6 +936,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 <Eye className="w-3 h-3" />
                 <span>Cutouts</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('matte')}
+                className={`px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  viewMode === 'matte'
+                    ? 'bg-white text-zinc-900 shadow-xs dark:shadow-none dark:bg-[#252A36] dark:text-white'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                }`}
+              >
+                Matte
+              </button>
             </div>
 
             <div className="hidden md:flex items-center gap-0.5 bg-zinc-100 dark:bg-[#151820] rounded-lg px-1 py-0.5">
@@ -852,7 +963,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               </span>
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.min(2, Number((z + 0.15).toFixed(2))))}
+                onClick={() => setZoom((z) => Math.min(3, Number((z + 0.15).toFixed(2))))}
                 aria-label="Zoom in"
                 className="p-1 text-zinc-500 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white rounded cursor-pointer"
               >
@@ -1017,6 +1128,28 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 {eraserSize}px
               </span>
             </div>
+
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="layer-eraser-softness"
+                className="text-[11px] text-zinc-600 dark:text-zinc-400 whitespace-nowrap"
+              >
+                Softness
+              </label>
+              <input
+                id="layer-eraser-softness"
+                type="range"
+                min={0}
+                max={3}
+                step={1}
+                value={eraserFeather}
+                onChange={(e) => setEraserFeather(Number(e.target.value))}
+                className="w-16 accent-rose-500 cursor-pointer"
+              />
+              <span className="font-mono text-[11px] text-zinc-700 dark:text-zinc-300 w-7 tabular-nums">
+                {eraserFeather}px
+              </span>
+            </div>
           </div>
 
           <label className="flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
@@ -1048,7 +1181,32 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       </div>
 
       {/* Interactive Viewport Stage */}
-      <div className="flex-1 overflow-auto flex items-center justify-center p-4 sm:p-8 checkerboard-bg relative">
+      <div
+        ref={viewportRef}
+        onWheel={(e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            const factor = e.deltaY < 0 ? 1.1 : 0.9;
+            setZoom((z) => Math.max(0.4, Math.min(3, Number((z * factor).toFixed(2)))));
+          }
+        }}
+        onPointerDownCapture={(e) => {
+          const vp = viewportRef.current;
+          if (!vp) return;
+          if (e.button === 1 || (spaceHeld && e.button === 0)) {
+            e.preventDefault();
+            e.stopPropagation();
+            panOriginRef.current = {
+              clientX: e.clientX,
+              clientY: e.clientY,
+              scrollLeft: vp.scrollLeft,
+              scrollTop: vp.scrollTop,
+            };
+            setIsPanning(true);
+          }
+        }}
+        className="flex-1 overflow-auto flex items-center justify-center p-4 sm:p-8 checkerboard-bg relative"
+      >
         <div
           ref={stageRef}
           data-testid="interactive-canvas-stage"
@@ -1065,14 +1223,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 ? `min(100%, ${Math.round(780 * zoom)}px)`
                 : `${Math.round(780 * zoom)}px`,
             aspectRatio: `${sourceAsset.width} / ${sourceAsset.height}`,
-            cursor:
-              toolMode === 'smart-brush' || toolMode === 'eraser'
-                ? 'none'
-                : toolMode === 'smart-select' || toolMode === 'manual-crop'
-                ? 'crosshair'
-                : activeInteraction?.kind === 'move'
-                ? 'grabbing'
-                : 'default',
+            cursor: isPanning
+              ? 'grabbing'
+              : spaceHeld
+              ? 'grab'
+              : toolMode === 'smart-brush' || toolMode === 'eraser'
+              ? 'none'
+              : toolMode === 'smart-select' || toolMode === 'manual-crop'
+              ? 'crosshair'
+              : activeInteraction?.kind === 'move'
+              ? 'grabbing'
+              : 'default',
             touchAction: 'none',
           }}
           className="relative isolate select-none shadow-2xl border border-zinc-300 dark:border-white/[0.1] rounded-lg overflow-hidden shrink-0 transition-transform duration-100"
@@ -1086,7 +1247,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               className="w-full h-full object-fill block pointer-events-none"
             />
           ) : (
-            <div className="w-full h-full checkerboard-light relative">
+            <div
+              data-testid={viewMode === 'matte' ? 'alpha-matte-stage' : 'cutouts-composite-stage'}
+              className={`w-full h-full relative ${
+                viewMode === 'matte' ? 'bg-[#050608]' : 'checkerboard-light'
+              }`}
+            >
               {sortedLayers
                 .filter((l) => l.visible && l.previewDataUrl)
                 .map((layer) => {
@@ -1111,9 +1277,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                         width: `${widthPct}%`,
                         height: `${heightPct}%`,
                         zIndex: layer.zIndex,
-                        opacity: isDimmed ? 0.42 : 1,
+                        opacity: isDimmed ? 0.35 : 1,
+                        filter:
+                          viewMode === 'matte'
+                            ? 'brightness(0) invert(1)'
+                            : 'drop-shadow(0 4px 12px rgba(0,0,0,0.22))',
                       }}
-                      className="absolute object-fill pointer-events-none drop-shadow-[0_4px_12px_rgba(0,0,0,0.22)] transition-opacity"
+                      className="absolute object-fill pointer-events-none transition-opacity"
                     />
                   );
                 })}
@@ -1197,10 +1367,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     ? color
                     : 'rgba(161, 161, 170, 0.35)',
                   backgroundColor: isSelected
-                    ? toolMode === 'eraser'
+                    ? toolMode === 'eraser' || viewMode === 'matte'
                       ? 'transparent'
                       : 'rgba(249, 115, 22, 0.06)'
-                    : isHovered
+                    : isHovered && viewMode !== 'matte'
                     ? 'rgba(255, 255, 255, 0.04)'
                     : 'transparent',
                   pointerEvents: toolMode === 'inspect' ? 'auto' : 'none',
@@ -1229,6 +1399,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               </div>
             );
           })}
+
+          {/* Smart Snap Alignment Guides */}
+          {snapGuides.map((g, idx) =>
+            g.axis === 'x' ? (
+              <div
+                key={`gx-${idx}-${g.pos}`}
+                style={{ left: `${(g.pos / sourceAsset.width) * 100}%` }}
+                className="absolute top-0 bottom-0 w-px bg-orange-500/90 pointer-events-none z-50"
+              />
+            ) : (
+              <div
+                key={`gy-${idx}-${g.pos}`}
+                style={{ top: `${(g.pos / sourceAsset.height) * 100}%` }}
+                className="absolute left-0 right-0 h-px bg-orange-500/90 pointer-events-none z-50"
+              />
+            )
+          )}
 
           {/* Smart Brush Selection Mask & Live Stroke/Cursor Overlay */}
           <canvas

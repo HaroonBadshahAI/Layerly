@@ -46,14 +46,22 @@ import { LayerPreviewCache, urlToBase64DataUrl } from './utils/previewCache';
 import { segmentationWorkerClient } from './utils/workerSegmentation';
 import {
   clearWorkspaceFromIdb,
+  createSavedProjectEntry,
+  deleteNamedProjectFromIdb,
+  listSavedProjectsFromIdb,
+  loadNamedProjectFromIdb,
   loadWorkspaceFromIdb,
+  saveNamedProjectToIdb,
   saveWorkspaceToIdb,
   serializeWorkspaceRecord,
+  type SavedProjectSummary,
 } from './utils/projectStorage';
 import { generateRealCodeFromSpec, type CodeOutputFormat } from './utils/imageToCode';
 import { parseGeminiApiError } from './utils/aiErrors';
-import { exportCompositionToMp4 } from './utils/videoRenderer';
+import { exportCompositionVideo, type VideoExportFormat } from './utils/videoRenderer';
 import { sanitizeLayerFilename } from './utils/remotionCodegen';
+import { computeAlignBox, type AlignOperation } from './utils/canvasGuides';
+import { buildMergedLayerRecord, duplicateLayerRecord } from './utils/layerOps';
 import { useStudioHistory } from './hooks/useStudioHistory';
 import { LeftToolRail } from './components/LeftToolRail';
 import { CanvasWorkspace, type CanvasToolMode } from './components/CanvasWorkspace';
@@ -84,6 +92,7 @@ function cleanupEqual(a: CleanupOptions, b: CleanupOptions): boolean {
   return (
     a.tolerance === b.tolerance &&
     a.edgeFeather === b.edgeFeather &&
+    (a.erasedFeather ?? 0) === (b.erasedFeather ?? 0) &&
     (a.maskExpand ?? 0) === (b.maskExpand ?? 0) &&
     a.punchInteriorHoles === b.punchInteriorHoles &&
     a.preserveEnclosedChildren === b.preserveEnclosedChildren &&
@@ -271,6 +280,8 @@ export default function App() {
   const [codeFormat, setCodeFormat] = useState<CodeOutputFormat>('remotion-tsx');
   const [aiGeneratedCode, setAiGeneratedCode] = useState<string | null>(null);
   const [isGeneratingAiCode, setIsGeneratingAiCode] = useState(false);
+  const [selectedLayerIds, setSelectedLayerIds] = useState<string[]>([]);
+  const [savedProjects, setSavedProjects] = useState<SavedProjectSummary[]>([]);
 
   const handleHistoryJump = useCallback(() => {
     dragBaseSnapshotRef.current = null;
@@ -315,6 +326,7 @@ export default function App() {
       previewSnapshot((curr) =>
         curr.selectedLayerId === id ? curr : { ...curr, selectedLayerId: id }
       );
+      setSelectedLayerIds(id ? [id] : []);
     },
     [previewSnapshot]
   );
@@ -323,6 +335,55 @@ export default function App() {
   const selectedLayerId = present.selectedLayerId;
   const compConfig = present.compConfig;
   const activeSelectionMask = present.activeSelectionMask;
+
+  useEffect(() => {
+    const validSet = new Set(persistedLayers.map((l) => l.id));
+    setSelectedLayerIds((prev) => {
+      const filtered = prev.filter((id) => validSet.has(id));
+      if (selectedLayerId && validSet.has(selectedLayerId) && !filtered.includes(selectedLayerId)) {
+        return filtered.length === 0 ? [selectedLayerId] : [selectedLayerId, ...filtered];
+      }
+      if (!selectedLayerId && filtered.length > 0 && filtered.length === prev.length) {
+        return filtered;
+      }
+      if (
+        filtered.length === prev.length &&
+        filtered.every((v, idx) => v === prev[idx])
+      ) {
+        return prev;
+      }
+      return filtered;
+    });
+  }, [persistedLayers, selectedLayerId]);
+
+  const handleSelectLayer = useCallback(
+    (id: string, additive = false) => {
+      if (!additive) {
+        setSelectedLayerId(id);
+        setRefinementNote(null);
+        return;
+      }
+      setSelectedLayerIds((prev) => {
+        const base = prev.length > 0 ? prev : selectedLayerId ? [selectedLayerId] : [];
+        const exists = base.includes(id);
+        const next = exists ? base.filter((x) => x !== id) : [...base, id];
+        if (next.length === 0) return base;
+        const nextPrimary = exists
+          ? selectedLayerId === id
+            ? next[next.length - 1]
+            : selectedLayerId
+          : id;
+        previewSnapshot((curr) =>
+          curr.selectedLayerId === nextPrimary
+            ? curr
+            : { ...curr, selectedLayerId: nextPrimary }
+        );
+        return next;
+      });
+      setRefinementNote(null);
+    },
+    [previewSnapshot, selectedLayerId, setSelectedLayerId]
+  );
 
   // Derive render-ready layers with memoized ObjectURL previews (zero Base64 PNG strings stored in Undo history)
   const layers: ExtractedLayer[] = useMemo(() => {
@@ -615,8 +676,10 @@ export default function App() {
     [buildLayerFromSpec, resetStudioSnapshot]
   );
 
-  // Hydrate from IndexedDB auto-save on mount, or load default Google Stitch graphic
+  // Load saved project summaries & hydrate active workspace from IndexedDB on mount
   useEffect(() => {
+    void listSavedProjectsFromIdb().then(setSavedProjects).catch(() => {});
+
     let cancelled = false;
     (async () => {
       const saved = await loadWorkspaceFromIdb();
@@ -1598,7 +1661,8 @@ export default function App() {
   const handleLayerEraseCommit = (
     layerId: string,
     strokePoints: Array<{ x: number; y: number }>,
-    eraserSize: number
+    eraserSize: number,
+    erasedFeather = 0
   ) => {
     const loaded = sourceCanvasRef.current;
     if (!loaded || strokePoints.length === 0) return;
@@ -1662,6 +1726,10 @@ export default function App() {
               parentLayerId: parentLayer!.id,
               erasedMask: transfer.nextTargetErasedMask,
               restoredMask: transfer.nextTargetRestoredMask,
+              cleanup: {
+                ...l.cleanup,
+                erasedFeather,
+              },
             };
           }
           if (l.id === parentLayer!.id) {
@@ -1687,6 +1755,10 @@ export default function App() {
                 ...l,
                 erasedMask: transfer.nextTargetErasedMask,
                 restoredMask: transfer.nextTargetRestoredMask,
+                cleanup: {
+                  ...l.cleanup,
+                  erasedFeather,
+                },
               }
             : l
         ),
@@ -1733,6 +1805,10 @@ export default function App() {
               parentLayerId: parentBaseLayer.id,
               erasedMask: transfer.nextTargetErasedMask,
               restoredMask: transfer.nextTargetRestoredMask,
+              cleanup: {
+                ...l.cleanup,
+                erasedFeather,
+              },
             };
           }
           return { ...l, zIndex: bumpedZ };
@@ -1802,6 +1878,269 @@ export default function App() {
       { coalesceKey: `nudge-${id}`, coalesceWindowMs: 450 }
     );
   };
+
+  const handleAlignLayer = useCallback(
+    (id: string, op: AlignOperation) => {
+      const target = historyRef.current.present.layers.find((l) => l.id === id);
+      if (!target) return;
+      if (target.locked) {
+        handleLockedLayerAttempt(target.name);
+        return;
+      }
+      const nextBox = computeAlignBox(
+        target.bbox,
+        historyRef.current.present.compConfig.width,
+        historyRef.current.present.compConfig.height,
+        op
+      );
+      commitSnapshot((curr) => ({
+        ...curr,
+        layers: curr.layers.map((l) => (l.id === id ? { ...l, bbox: nextBox } : l)),
+      }));
+    },
+    [commitSnapshot, handleLockedLayerAttempt, historyRef]
+  );
+
+  const handleDuplicateLayer = useCallback(
+    (id: string) => {
+      const target = historyRef.current.present.layers.find((l) => l.id === id);
+      if (!target) return;
+      const newId = nextLayerId();
+      commitSnapshot((curr) => {
+        const maxZ = curr.layers.reduce((m, l) => Math.max(m, l.zIndex), 0);
+        const clone = duplicateLayerRecord(target, newId, maxZ + 1);
+        return {
+          ...curr,
+          layers: [...curr.layers, clone],
+          selectedLayerId: clone.id,
+        };
+      });
+      setSelectedLayerIds([newId]);
+      setRefinementNote(null);
+    },
+    [commitSnapshot, historyRef]
+  );
+
+  const handleMergeSelectedLayers = useCallback(() => {
+    const loaded = sourceCanvasRef.current;
+    if (!loaded) return;
+    const selSet = new Set(selectedLayerIds);
+    const toMerge = historyRef.current.present.layers.filter(
+      (l) => selSet.has(l.id) && !l.isParentBase
+    );
+    if (toMerge.length < 2) return;
+
+    const layerOpaqueMasks = toMerge.map((layer) => ({
+      layer,
+      mask: computeLayerOpaqueMaskRegion(loaded, layer as ExtractedLayer) ?? null,
+    }));
+    const newId = nextLayerId();
+    const merged = buildMergedLayerRecord({
+      layersToMerge: toMerge,
+      layerOpaqueMasks,
+      newId,
+    });
+    if (!merged) return;
+
+    const mergedIds = new Set(toMerge.map((l) => l.id));
+    commitSnapshot((curr) => {
+      const remaining = curr.layers
+        .filter((l) => !mergedIds.has(l.id))
+        .map((l) =>
+          l.parentLayerId && mergedIds.has(l.parentLayerId)
+            ? { ...l, parentLayerId: merged.id }
+            : l
+        );
+      return {
+        ...curr,
+        layers: [...remaining, merged],
+        selectedLayerId: merged.id,
+      };
+    });
+    setSelectedLayerIds([merged.id]);
+    setInfoBanner(`Merged ${toMerge.length} layers into "${merged.name}".`);
+  }, [commitSnapshot, historyRef, selectedLayerIds]);
+
+  const handleDeleteSelectedLayers = useCallback(() => {
+    if (selectedLayerIds.length === 0) return;
+    const delSet = new Set(selectedLayerIds);
+    commitSnapshot((curr) => {
+      const remaining = curr.layers.filter((l) => !delSet.has(l.id));
+      const nextSel =
+        curr.selectedLayerId && !delSet.has(curr.selectedLayerId)
+          ? curr.selectedLayerId
+          : remaining[remaining.length - 1]?.id ?? null;
+      return {
+        ...curr,
+        layers: remaining,
+        selectedLayerId: nextSel,
+      };
+    });
+    setSelectedLayerIds([]);
+  }, [commitSnapshot, selectedLayerIds]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 'd') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const activeId = historyRef.current.present.selectedLayerId;
+      if (!activeId) return;
+      e.preventDefault();
+      handleDuplicateLayer(activeId);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleDuplicateLayer, historyRef]);
+
+  const handleUpdateLayerTiming = useCallback(
+    (
+      id: string,
+      patch: { startFrame?: number; durationFrames?: number },
+      commit = true
+    ) => {
+      if (!commit) {
+        if (dragBaseSnapshotRef.current === null) {
+          dragBaseSnapshotRef.current = historyRef.current.present;
+        }
+        previewSnapshot((curr) => ({
+          ...curr,
+          layers: curr.layers.map((l) =>
+            l.id === id ? { ...l, motion: { ...l.motion, ...patch } } : l
+          ),
+        }));
+        return;
+      }
+
+      const baseSnap = dragBaseSnapshotRef.current;
+      dragBaseSnapshotRef.current = null;
+      if (baseSnap) {
+        const origLayer = baseSnap.layers.find((l) => l.id === id);
+        const nextSnap: StudioSnapshot = {
+          ...baseSnap,
+          layers: baseSnap.layers.map((l) =>
+            l.id === id ? { ...l, motion: { ...l.motion, ...patch } } : l
+          ),
+        };
+        const changed =
+          !origLayer ||
+          origLayer.motion.startFrame !== (patch.startFrame ?? origLayer.motion.startFrame) ||
+          origLayer.motion.durationFrames !==
+            (patch.durationFrames ?? origLayer.motion.durationFrames);
+        if (changed) {
+          replaceWithBasePush(baseSnap, nextSnap);
+        } else {
+          previewSnapshot(() => nextSnap);
+        }
+        return;
+      }
+
+      commitSnapshot(
+        (curr) => ({
+          ...curr,
+          layers: curr.layers.map((l) =>
+            l.id === id ? { ...l, motion: { ...l.motion, ...patch } } : l
+          ),
+        }),
+        { coalesceKey: `timing-${id}-${Object.keys(patch).sort().join(',')}`, coalesceWindowMs: 450 }
+      );
+    },
+    [commitSnapshot, historyRef, previewSnapshot, replaceWithBasePush]
+  );
+
+  const handleSaveProjectSnapshot = useCallback(
+    async (name: string) => {
+      const asset = sourceAssetRef.current;
+      if (!asset) return;
+      const record = serializeWorkspaceRecord({
+        activeSampleId,
+        sourceName: asset.name,
+        sourceWidth: asset.width,
+        sourceHeight: asset.height,
+        sourceUrl: asset.url.startsWith('blob:') ? undefined : asset.url,
+        sourceBlob: sourceBlobRef.current,
+        layers: historyRef.current.present.layers,
+        selectedLayerId: historyRef.current.present.selectedLayerId,
+        compConfig: historyRef.current.present.compConfig,
+        activeSelectionMask: historyRef.current.present.activeSelectionMask,
+        codeTheme,
+        codeFormat,
+      });
+      const entry = createSavedProjectEntry({
+        id: `proj-${Date.now()}`,
+        name,
+        record,
+      });
+      await saveNamedProjectToIdb(entry);
+      const updated = await listSavedProjectsFromIdb();
+      setSavedProjects(updated);
+      setInfoBanner(`Saved project snapshot "${entry.name}".`);
+    },
+    [activeSampleId, codeFormat, codeTheme, historyRef]
+  );
+
+  const handleLoadSavedProject = useCallback(
+    async (id: string) => {
+      const entry = await loadNamedProjectFromIdb(id);
+      if (!entry) {
+        setErrorBanner('Could not load saved project snapshot.');
+        return;
+      }
+      const saved = entry.record;
+      const loadUrl = saved.sourceBlob
+        ? URL.createObjectURL(saved.sourceBlob)
+        : saved.sourceUrl ?? DEFAULT_STITCH_ASSET_URL;
+      const loaded = await loadImageToCanvas(loadUrl);
+      if (sourceObjectUrlRef.current && sourceObjectUrlRef.current !== loadUrl) {
+        URL.revokeObjectURL(sourceObjectUrlRef.current);
+      }
+      sourceObjectUrlRef.current = loadUrl.startsWith('blob:') ? loadUrl : null;
+      sourceBlobRef.current = saved.sourceBlob;
+      sourceCanvasRef.current = loaded;
+      previewCacheRef.current.clear();
+      lastPreviewByIdRef.current.clear();
+
+      setActiveSampleId(saved.activeSampleId);
+      setCodeTheme(saved.codeTheme);
+      setCodeFormat(saved.codeFormat);
+      setAiGeneratedCode(null);
+      setSourceAsset({
+        id: saved.activeSampleId,
+        name: saved.sourceName,
+        url: loadUrl,
+        width: loaded.width,
+        height: loaded.height,
+      });
+      setSourceLoadVersion((v) => v + 1);
+      void segmentationWorkerClient.ensureSourceSynced(saved.activeSampleId, loaded, true);
+
+      resetStudioSnapshot({
+        layers: saved.layers,
+        selectedLayerId: saved.selectedLayerId,
+        compConfig: saved.compConfig,
+        activeSelectionMask: saved.activeSelectionMask,
+      });
+      setSelectedLayerIds(saved.selectedLayerId ? [saved.selectedLayerId] : []);
+      void saveWorkspaceToIdb(saved);
+      setInfoBanner(`Loaded project snapshot "${entry.name}".`);
+    },
+    [resetStudioSnapshot]
+  );
+
+  const handleDeleteSavedProject = useCallback(async (id: string) => {
+    await deleteNamedProjectFromIdb(id);
+    const updated = await listSavedProjectsFromIdb();
+    setSavedProjects(updated);
+  }, []);
 
   const handleDownloadLayerPng = useCallback(
     (layer: ExtractedLayer, indexHint?: number) => {
@@ -1940,21 +2279,23 @@ export default function App() {
     }
   };
 
-  const handleExportMp4 = async () => {
+  const handleExportVideo = async (format: VideoExportFormat = 'mp4') => {
+    const label = format.toUpperCase();
     mp4AbortRef.current?.abort();
     const controller = new AbortController();
     mp4AbortRef.current = controller;
 
     setIsExportingMp4(true);
     setMp4Progress(2);
-    setMp4Phase('Preparing frames...');
+    setMp4Phase(`Preparing ${label} frames...`);
     setErrorBanner(null);
 
     try {
-      await exportCompositionToMp4({
+      await exportCompositionVideo({
         layers: layersRef.current,
         config: compConfig,
         projectName: sourceAsset?.name ?? 'layer-motion-animation',
+        format,
         onProgress: (pct, phase) => {
           setMp4Progress(pct);
           setMp4Phase(phase);
@@ -1965,11 +2306,11 @@ export default function App() {
       const msg = err instanceof Error ? err.message : '';
       if (
         (err instanceof DOMException && err.name === 'AbortError') ||
-        msg === 'MP4 export cancelled.'
+        msg.endsWith('export cancelled.')
       ) {
-        setInfoBanner('MP4 export cancelled.');
+        setInfoBanner(`${label} export cancelled.`);
       } else {
-        setErrorBanner(msg || 'Failed to export MP4 video.');
+        setErrorBanner(msg || `Failed to export ${label} video.`);
       }
     } finally {
       if (mp4AbortRef.current === controller) {
@@ -2254,10 +2595,8 @@ export default function App() {
           isProcessing={isProcessing}
           layers={layers}
           selectedLayerId={selectedLayerId}
-          onSelectLayer={(id) => {
-            setSelectedLayerId(id);
-            setRefinementNote(null);
-          }}
+          selectedLayerIds={selectedLayerIds}
+          onSelectLayer={handleSelectLayer}
           onToggleVisibility={(id) =>
             commitSnapshot((curr) => ({
               ...curr,
@@ -2268,6 +2607,9 @@ export default function App() {
           }
           onToggleLock={handleToggleLock}
           onMoveLayerZ={handleMoveLayerZ}
+          onDuplicateLayer={handleDuplicateLayer}
+          onMergeSelectedLayers={handleMergeSelectedLayers}
+          onDeleteSelectedLayers={handleDeleteSelectedLayers}
           onDeleteLayer={(id) => {
             commitSnapshot((curr) => ({
               ...curr,
@@ -2286,9 +2628,14 @@ export default function App() {
               selectedLayerId: null,
               activeSelectionMask: null,
             }));
+            setSelectedLayerIds([]);
             setRefinementNote(null);
             setInfoBanner(null);
           }}
+          savedProjects={savedProjects}
+          onSaveProjectSnapshot={handleSaveProjectSnapshot}
+          onLoadSavedProject={handleLoadSavedProject}
+          onDeleteSavedProject={handleDeleteSavedProject}
         />
 
         {workspaceMode === 'canvas' ? (
@@ -2306,10 +2653,7 @@ export default function App() {
             selectedLayerId={selectedLayerId}
             toolMode={toolMode}
             onToolModeChange={setToolMode}
-            onSelectLayer={(id) => {
-              setSelectedLayerId(id);
-              setRefinementNote(null);
-            }}
+            onSelectLayer={(id) => handleSelectLayer(id, false)}
             onSmartSelectClick={(x, y) => void handleSmartSelectClick(x, y)}
             onManualBoxCreate={handleManualBoxCreate}
             onUpdateLayerBox={handleUpdateLayerBox}
@@ -2344,7 +2688,7 @@ export default function App() {
             layers={layers}
             config={compConfig}
             selectedLayerId={selectedLayerId}
-            onSelectLayer={setSelectedLayerId}
+            onSelectLayer={(id) => handleSelectLayer(id, false)}
             onUpdateConfig={(patch) =>
               commitSnapshot(
                 (curr) => ({
@@ -2354,21 +2698,9 @@ export default function App() {
                 { coalesceKey: `comp-${Object.keys(patch).sort().join(',')}` }
               )
             }
-            onUpdateLayerStartFrame={(id, startFrame) =>
-              commitSnapshot(
-                (curr) => ({
-                  ...curr,
-                  layers: curr.layers.map((l) =>
-                    l.id === id
-                      ? { ...l, motion: { ...l.motion, startFrame } }
-                      : l
-                  ),
-                }),
-                { coalesceKey: `start-${id}`, coalesceWindowMs: 500 }
-              )
-            }
+            onUpdateLayerTiming={handleUpdateLayerTiming}
             onApplyStagger={handleApplyStagger}
-            onExportMp4={() => void handleExportMp4()}
+            onExportVideo={(format) => void handleExportVideo(format)}
             onCancelMp4={handleCancelMp4}
             isExportingMp4={isExportingMp4}
             mp4Progress={mp4Progress}
@@ -2428,6 +2760,7 @@ export default function App() {
               )
             }
             onToggleLock={handleToggleLock}
+            onAlignLayer={handleAlignLayer}
             onUpdateCleanup={handleUpdateCleanup}
             onUpdateMotion={(id, patch) =>
               commitSnapshot(
@@ -2467,7 +2800,7 @@ export default function App() {
             sourceAsset?.name ?? 'layer-motion-project'
           )
         }
-        onDownloadMp4={handleExportMp4}
+        onDownloadVideo={(format) => handleExportVideo(format)}
         onCancelMp4={handleCancelMp4}
         isExportingMp4={isExportingMp4}
         mp4Progress={mp4Progress}

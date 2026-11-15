@@ -60,6 +60,8 @@ export interface CleanupOptions {
   edgeFeather: number;
   /** Expand (+) or contract (-) foreground mask silhouette in pixels (-4..4) */
   maskExpand?: number;
+  /** Softness feather radius (0-3 px) applied along erased mask boundaries */
+  erasedFeather?: number;
   /** Remove enclosed background holes (e.g. inside rings, letters, gaps) */
   punchInteriorHoles: boolean;
   /** Keep enclosed contrasting child elements (e.g. text/icons inside a button) */

@@ -8,8 +8,9 @@ import type {
 import type { CodeOutputFormat } from './imageToCode';
 
 const DB_NAME = 'layermotion-studio-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'workspaces';
+const PROJECTS_STORE = 'projects';
 const ACTIVE_KEY = 'active-workspace';
 
 export interface SavedWorkspaceRecord {
@@ -27,6 +28,25 @@ export interface SavedWorkspaceRecord {
   activeSelectionMask: LayerMaskRegion | null;
   codeTheme: MotionStyleTheme;
   codeFormat: CodeOutputFormat;
+}
+
+export interface SavedProjectEntry {
+  id: string;
+  name: string;
+  updatedAt: number;
+  layerCount: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  record: SavedWorkspaceRecord;
+}
+
+export interface SavedProjectSummary {
+  id: string;
+  name: string;
+  updatedAt: number;
+  layerCount: number;
+  sourceWidth: number;
+  sourceHeight: number;
 }
 
 export function stripLayerPreview(
@@ -86,6 +106,40 @@ export function isValidSavedWorkspaceRecord(
   );
 }
 
+export function createSavedProjectEntry(params: {
+  id: string;
+  name: string;
+  record: SavedWorkspaceRecord;
+}): SavedProjectEntry {
+  const cleanName = params.name.trim() || params.record.sourceName || 'Untitled Project';
+  return {
+    id: params.id,
+    name: cleanName,
+    updatedAt: params.record.updatedAt,
+    layerCount: params.record.layers.length,
+    sourceWidth: params.record.sourceWidth,
+    sourceHeight: params.record.sourceHeight,
+    record: params.record,
+  };
+}
+
+export function isValidSavedProjectEntry(
+  raw: unknown
+): raw is SavedProjectEntry {
+  if (!raw || typeof raw !== 'object') return false;
+  const entry = raw as Partial<SavedProjectEntry>;
+  return (
+    typeof entry.id === 'string' &&
+    entry.id.length > 0 &&
+    typeof entry.name === 'string' &&
+    typeof entry.updatedAt === 'number' &&
+    typeof entry.layerCount === 'number' &&
+    typeof entry.sourceWidth === 'number' &&
+    typeof entry.sourceHeight === 'number' &&
+    isValidSavedWorkspaceRecord(entry.record)
+  );
+}
+
 function openWorkspaceDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
@@ -97,6 +151,9 @@ function openWorkspaceDb(): Promise<IDBDatabase> {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME);
+      }
+      if (!db.objectStoreNames.contains(PROJECTS_STORE)) {
+        db.createObjectStore(PROJECTS_STORE, { keyPath: 'id' });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -163,3 +220,96 @@ export async function clearWorkspaceFromIdb(): Promise<void> {
     // ignore storage cleanup errors
   }
 }
+
+export async function saveNamedProjectToIdb(
+  entry: SavedProjectEntry
+): Promise<void> {
+  const db = await openWorkspaceDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(PROJECTS_STORE, 'readwrite');
+      const store = tx.objectStore(PROJECTS_STORE);
+      store.put(entry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () =>
+        reject(tx.error ?? new Error('Failed to save project snapshot.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function listSavedProjectsFromIdb(): Promise<SavedProjectSummary[]> {
+  try {
+    const db = await openWorkspaceDb();
+    try {
+      const entries = await new Promise<unknown[]>((resolve, reject) => {
+        const tx = db.transaction(PROJECTS_STORE, 'readonly');
+        const store = tx.objectStore(PROJECTS_STORE);
+        const req = store.getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () =>
+          reject(req.error ?? new Error('Failed to list saved projects.'));
+      });
+      return entries
+        .filter(isValidSavedProjectEntry)
+        .map((e) => ({
+          id: e.id,
+          name: e.name,
+          updatedAt: e.updatedAt,
+          layerCount: e.layerCount,
+          sourceWidth: e.sourceWidth,
+          sourceHeight: e.sourceHeight,
+        }))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return [];
+  }
+}
+
+export async function loadNamedProjectFromIdb(
+  id: string
+): Promise<SavedProjectEntry | null> {
+  try {
+    const db = await openWorkspaceDb();
+    try {
+      const result = await new Promise<unknown>((resolve, reject) => {
+        const tx = db.transaction(PROJECTS_STORE, 'readonly');
+        const store = tx.objectStore(PROJECTS_STORE);
+        const req = store.get(id);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () =>
+          reject(req.error ?? new Error('Failed to load project.'));
+      });
+      return isValidSavedProjectEntry(result) ? result : null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteNamedProjectFromIdb(id: string): Promise<void> {
+  try {
+    const db = await openWorkspaceDb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(PROJECTS_STORE, 'readwrite');
+        const store = tx.objectStore(PROJECTS_STORE);
+        store.delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () =>
+          reject(tx.error ?? new Error('Failed to delete project.'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // ignore storage delete errors
+  }
+}
+

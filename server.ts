@@ -437,28 +437,89 @@ Requirements:
     }
   });
 
-  // 4. MP4 Video Export: Encodes rendered animation frames to H.264 MP4 via ffmpeg
-  app.post('/api/export/mp4', async (req, res) => {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'layermotion-mp4-'));
+  async function encodeExportFrames(params: {
+    format: 'mp4' | 'webm' | 'gif';
+    fps: number;
+    frames: string[];
+    transparent?: boolean;
+  }): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'layermotion-video-'));
     try {
-      const { fps = 30, frames } = req.body as {
-        fps?: number;
-        frames?: string[];
-      };
-
-      if (!Array.isArray(frames) || frames.length === 0) {
-        return res.status(400).json({ error: 'No frames supplied for MP4 encoding.' });
-      }
-
-      const safeFps = Math.max(12, Math.min(60, Math.round(Number(fps) || 30)));
+      const { format, fps, frames, transparent = false } = params;
+      const safeFps = Math.max(10, Math.min(60, Math.round(Number(fps) || 30)));
+      const firstIsPng = typeof frames[0] === 'string' && frames[0].startsWith('data:image/png');
+      const ext = firstIsPng ? 'png' : 'jpg';
 
       await Promise.all(
         frames.map(async (frameDataUrl, idx) => {
-          const base64 = frameDataUrl.replace(/^data:image\/\w+;base64,/, '');
-          const filePath = path.join(tmpDir, `frame_${String(idx).padStart(4, '0')}.jpg`);
+          const base64 = frameDataUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+          const filePath = path.join(tmpDir, `frame_${String(idx).padStart(4, '0')}.${ext}`);
           await fs.writeFile(filePath, Buffer.from(base64, 'base64'));
         })
       );
+
+      const inputPattern = path.join(tmpDir, `frame_%04d.${ext}`);
+
+      if (format === 'webm') {
+        const outWebm = path.join(tmpDir, 'animation.webm');
+        const pixFmt = transparent && firstIsPng ? 'yuva420p' : 'yuv420p';
+        await execFileAsync('ffmpeg', [
+          '-y',
+          '-framerate',
+          String(safeFps),
+          '-i',
+          inputPattern,
+          '-c:v',
+          'libvpx-vp9',
+          '-pix_fmt',
+          pixFmt,
+          '-auto-alt-ref',
+          '0',
+          '-b:v',
+          '0',
+          '-crf',
+          '30',
+          outWebm,
+        ]);
+        return {
+          buffer: await fs.readFile(outWebm),
+          contentType: 'video/webm',
+          filename: 'layer-motion-animation.webm',
+        };
+      }
+
+      if (format === 'gif') {
+        const gifFps = Math.min(20, safeFps);
+        const palettePath = path.join(tmpDir, 'palette.png');
+        const outGif = path.join(tmpDir, 'animation.gif');
+        await execFileAsync('ffmpeg', [
+          '-y',
+          '-framerate',
+          String(safeFps),
+          '-i',
+          inputPattern,
+          '-vf',
+          `fps=${gifFps},palettegen=reserve_transparent=1:stats_mode=diff`,
+          palettePath,
+        ]);
+        await execFileAsync('ffmpeg', [
+          '-y',
+          '-framerate',
+          String(safeFps),
+          '-i',
+          inputPattern,
+          '-i',
+          palettePath,
+          '-lavfi',
+          `fps=${gifFps} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=3:alpha_threshold=128`,
+          outGif,
+        ]);
+        return {
+          buffer: await fs.readFile(outGif),
+          contentType: 'image/gif',
+          filename: 'layer-motion-animation.gif',
+        };
+      }
 
       const outMp4 = path.join(tmpDir, 'animation.mp4');
       await execFileAsync('ffmpeg', [
@@ -466,7 +527,7 @@ Requirements:
         '-framerate',
         String(safeFps),
         '-i',
-        path.join(tmpDir, 'frame_%04d.jpg'),
+        inputPattern,
         '-c:v',
         'libx264',
         '-pix_fmt',
@@ -477,16 +538,77 @@ Requirements:
         '18',
         outMp4,
       ]);
+      return {
+        buffer: await fs.readFile(outMp4),
+        contentType: 'video/mp4',
+        filename: 'layer-motion-animation.mp4',
+      };
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 
-      const mp4Buffer = await fs.readFile(outMp4);
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Content-Disposition', 'attachment; filename="layer-motion-animation.mp4"');
-      res.send(mp4Buffer);
+  // 4. Video Export: Encodes rendered animation frames to H.264 MP4, transparent VP9 WebM, or Animated GIF
+  app.post('/api/export/video', async (req, res) => {
+    try {
+      const {
+        format = 'mp4',
+        fps = 30,
+        frames,
+        transparent = false,
+      } = req.body as {
+        format?: 'mp4' | 'webm' | 'gif';
+        fps?: number;
+        frames?: string[];
+        transparent?: boolean;
+      };
+
+      if (!Array.isArray(frames) || frames.length === 0) {
+        return res.status(400).json({ error: 'No frames supplied for video encoding.' });
+      }
+
+      const safeFormat = format === 'webm' || format === 'gif' ? format : 'mp4';
+      const result = await encodeExportFrames({
+        format: safeFormat,
+        fps,
+        frames,
+        transparent: Boolean(transparent),
+      });
+
+      res.setHeader('Content-Type', result.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
+      res.send(result.buffer);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Video encoding failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Backwards-compatible MP4 endpoint
+  app.post('/api/export/mp4', async (req, res) => {
+    try {
+      const { fps = 30, frames } = req.body as {
+        fps?: number;
+        frames?: string[];
+      };
+
+      if (!Array.isArray(frames) || frames.length === 0) {
+        return res.status(400).json({ error: 'No frames supplied for MP4 encoding.' });
+      }
+
+      const result = await encodeExportFrames({
+        format: 'mp4',
+        fps,
+        frames,
+        transparent: false,
+      });
+
+      res.setHeader('Content-Type', result.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
+      res.send(result.buffer);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'MP4 encoding failed.';
       res.status(500).json({ error: message });
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 

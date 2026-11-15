@@ -10,6 +10,8 @@ function loadLayerImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+export type VideoExportFormat = 'mp4' | 'webm' | 'gif';
+
 export interface Mp4ExportOptions {
   layers: ExtractedLayer[];
   config: CompositionConfig;
@@ -18,23 +20,29 @@ export interface Mp4ExportOptions {
   signal?: AbortSignal;
 }
 
+export interface VideoExportOptions extends Mp4ExportOptions {
+  format?: VideoExportFormat;
+}
+
 /**
  * Renders every animation frame of the Remotion layer composition onto an HTML5 canvas
- * using identical spring/interpolate transform math and encodes it to H.264 MP4 via the server.
+ * using identical spring/interpolate transform math and encodes it via the server.
  */
-export async function exportCompositionToMp4({
+export async function exportCompositionVideo({
   layers,
   config,
   projectName,
+  format = 'mp4',
   onProgress,
   signal,
-}: Mp4ExportOptions): Promise<void> {
+}: VideoExportOptions): Promise<void> {
+  const formatLabel = format.toUpperCase();
   const activeLayers = [...layers]
     .filter((l) => l.visible && Boolean(l.previewDataUrl))
     .sort((a, b) => a.zIndex - b.zIndex);
 
   if (activeLayers.length === 0) {
-    throw new Error('No visible layers available to render MP4 video.');
+    throw new Error(`No visible layers available to render ${formatLabel} video.`);
   }
 
   onProgress?.(5, 'Preparing layer assets...');
@@ -46,12 +54,12 @@ export async function exportCompositionToMp4({
   );
 
   if (signal?.aborted) {
-    throw new Error('MP4 export cancelled.');
+    throw new Error(`${formatLabel} export cancelled.`);
   }
 
   // Scale down gently if very large so encoding stays fast while keeping crisp aspect ratio;
-  // enforce even dimensions required by H.264 yuv420p.
-  const maxDim = 1280;
+  // enforce even dimensions required by H.264 / VP9.
+  const maxDim = format === 'gif' ? 800 : 1280;
   const scale = Math.min(1, maxDim / Math.max(config.width, config.height));
   const outWidth = Math.max(2, Math.round(config.width * scale) & ~1);
   const outHeight = Math.max(2, Math.round(config.height * scale) & ~1);
@@ -63,9 +71,11 @@ export async function exportCompositionToMp4({
   canvas.height = outHeight;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    throw new Error('Could not create 2D context for MP4 rendering.');
+    throw new Error(`Could not create 2D context for ${formatLabel} rendering.`);
   }
 
+  const preserveAlpha =
+    (format === 'webm' || format === 'gif') && config.backgroundType === 'transparent';
   const bgFill =
     config.backgroundType === 'white'
       ? '#FFFFFF'
@@ -75,15 +85,20 @@ export async function exportCompositionToMp4({
 
   const frames: string[] = [];
   const totalFrames = Math.max(1, config.durationInFrames);
+  const encodePng = format === 'webm' || format === 'gif';
 
   for (let frame = 0; frame < totalFrames; frame++) {
     if (signal?.aborted) {
-      throw new Error('MP4 export cancelled.');
+      throw new Error(`${formatLabel} export cancelled.`);
     }
 
     ctx.save();
-    ctx.fillStyle = bgFill;
-    ctx.fillRect(0, 0, outWidth, outHeight);
+    if (preserveAlpha) {
+      ctx.clearRect(0, 0, outWidth, outHeight);
+    } else {
+      ctx.fillStyle = bgFill;
+      ctx.fillRect(0, 0, outWidth, outHeight);
+    }
 
     for (const { layer, img } of loadedImages) {
       const tf = computeLayerFrameTransform(
@@ -114,7 +129,9 @@ export async function exportCompositionToMp4({
     }
 
     ctx.restore();
-    frames.push(canvas.toDataURL('image/jpeg', 0.92));
+    frames.push(
+      encodePng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.92)
+    );
 
     if (frame % 6 === 0 || frame === totalFrames - 1) {
       const pct = 10 + Math.round(((frame + 1) / totalFrames) * 65);
@@ -123,20 +140,34 @@ export async function exportCompositionToMp4({
     }
   }
 
-  onProgress?.(80, 'Encoding H.264 MP4 video...');
-  const res = await fetch('/api/export/mp4', {
+  onProgress?.(
+    80,
+    format === 'webm'
+      ? 'Encoding transparent WebM...'
+      : format === 'gif'
+      ? 'Encoding palette GIF...'
+      : 'Encoding H.264 MP4...'
+  );
+
+  const safeBase =
+    projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') ||
+    'layer-motion-animation';
+
+  const res = await fetch('/api/export/video', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      format,
       fps: config.fps,
       frames,
-      filename: `${projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'animation'}.mp4`,
+      transparent: preserveAlpha,
+      filename: `${safeBase}.${format}`,
     }),
     signal,
   });
 
   if (!res.ok) {
-    let errMsg = 'MP4 video encoding failed.';
+    let errMsg = `${formatLabel} video encoding failed.`;
     try {
       const errJson = (await res.json()) as { error?: string };
       if (errJson.error) errMsg = errJson.error;
@@ -146,15 +177,19 @@ export async function exportCompositionToMp4({
     throw new Error(errMsg);
   }
 
-  onProgress?.(96, 'Downloading MP4...');
+  onProgress?.(96, `Downloading ${formatLabel}...`);
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'layer-motion'}.mp4`;
+  a.download = `${safeBase}.${format}`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 3000);
-  onProgress?.(100, 'MP4 downloaded');
+  onProgress?.(100, `${formatLabel} downloaded`);
+}
+
+export async function exportCompositionToMp4(options: Mp4ExportOptions): Promise<void> {
+  return exportCompositionVideo({ ...options, format: 'mp4' });
 }

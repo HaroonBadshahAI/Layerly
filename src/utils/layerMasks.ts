@@ -897,6 +897,7 @@ export function applyLayerMasksToRgba(params: {
   edgeFeather?: number;
   defringe?: boolean;
   maskExpand?: number;
+  erasedFeather?: number;
 }): Uint8ClampedArray {
   const {
     cleanedCropRgba,
@@ -909,6 +910,7 @@ export function applyLayerMasksToRgba(params: {
     edgeFeather = 1,
     defringe = true,
     maskExpand = 0,
+    erasedFeather = 0,
   } = params;
 
   const w = Math.max(0, Math.round(bbox.width));
@@ -919,6 +921,7 @@ export function applyLayerMasksToRgba(params: {
 
   const clampedFeather = Math.max(0, Math.min(3, Math.round(edgeFeather)));
   const clampedExpand = Math.max(-4, Math.min(4, Math.round(maskExpand)));
+  const clampedErasedFeather = Math.max(0, Math.min(3, Math.round(erasedFeather)));
 
   if (isParentBase) {
     // Parent base layer starts transparent and reveals ONLY pixels explicitly restored from child erasures
@@ -995,6 +998,42 @@ export function applyLayerMasksToRgba(params: {
       for (let i = 0; i < total; i++) {
         if (erased[i]) {
           out[i * 4 + 3] = 0;
+        }
+      }
+
+      if (clampedErasedFeather > 0) {
+        const r = clampedErasedFeather;
+        const rSq = r * r;
+        const maxDist = r + 1;
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            const idx = row + x;
+            if (erased[idx] || out[idx * 4 + 3] === 0) continue;
+            let nearestSq = maxDist * maxDist;
+            const y0 = Math.max(0, y - r);
+            const y1 = Math.min(h - 1, y + r);
+            const x0 = Math.max(0, x - r);
+            const x1 = Math.min(w - 1, x + r);
+            for (let ny = y0; ny <= y1; ny++) {
+              const dy = ny - y;
+              const dySq = dy * dy;
+              const nRow = ny * w;
+              for (let nx = x0; nx <= x1; nx++) {
+                if (!erased[nRow + nx]) continue;
+                const dx = nx - x;
+                const dSq = dx * dx + dySq;
+                if (dSq <= rSq && dSq < nearestSq) {
+                  nearestSq = dSq;
+                }
+              }
+            }
+            if (nearestSq <= rSq) {
+              const dist = Math.sqrt(nearestSq);
+              const factor = Math.max(0, Math.min(1, dist / maxDist));
+              out[idx * 4 + 3] = Math.round(out[idx * 4 + 3] * factor);
+            }
+          }
         }
       }
     }

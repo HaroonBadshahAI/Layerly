@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { LayerComposition } from '../remotion/LayerComposition';
 import type { CompositionConfig, ExtractedLayer } from '../types/layers';
+import type { VideoExportFormat } from '../utils/videoRenderer';
 
 interface RemotionStageProps {
   leftOpen: boolean;
@@ -29,9 +30,13 @@ interface RemotionStageProps {
   selectedLayerId: string | null;
   onSelectLayer: (id: string) => void;
   onUpdateConfig: (patch: Partial<CompositionConfig>) => void;
-  onUpdateLayerStartFrame: (id: string, startFrame: number) => void;
+  onUpdateLayerTiming: (
+    id: string,
+    patch: { startFrame?: number; durationFrames?: number },
+    commit?: boolean
+  ) => void;
   onApplyStagger: (staggerFrames: number) => void;
-  onExportMp4: () => void;
+  onExportVideo: (format: VideoExportFormat) => void;
   onCancelMp4: () => void;
   isExportingMp4: boolean;
   mp4Progress: number;
@@ -52,9 +57,9 @@ export const RemotionStage: React.FC<RemotionStageProps> = ({
   selectedLayerId,
   onSelectLayer,
   onUpdateConfig,
-  onUpdateLayerStartFrame,
+  onUpdateLayerTiming,
   onApplyStagger,
-  onExportMp4,
+  onExportVideo,
   onCancelMp4,
   isExportingMp4,
   mp4Progress,
@@ -63,6 +68,20 @@ export const RemotionStage: React.FC<RemotionStageProps> = ({
   const playerRef = useRef<PlayerRef | null>(null);
   const [isPlaying, setIsPlaying] = useState(true);
   const [currentFrame, setCurrentFrame] = useState(0);
+  const [exportFormat, setExportFormat] = useState<VideoExportFormat>('mp4');
+
+  const [timelineDrag, setTimelineDrag] = useState<{
+    kind: 'move' | 'resize' | 'scrub';
+    layerId?: string;
+    laneEl: HTMLElement;
+    startClientX: number;
+    origStart: number;
+    origDuration: number;
+  } | null>(null);
+  const timelineDragRef = useRef(timelineDrag);
+  timelineDragRef.current = timelineDrag;
+  const latestTimingRef = useRef({ onUpdateLayerTiming, config });
+  latestTimingRef.current = { onUpdateLayerTiming, config };
 
   useEffect(() => {
     const player = playerRef.current;
@@ -111,11 +130,102 @@ export const RemotionStage: React.FC<RemotionStageProps> = ({
   };
 
   const seekToFrame = (frame: number) => {
+    const clamped = Math.max(0, Math.min(config.durationInFrames - 1, Math.round(frame)));
     const player = playerRef.current;
-    if (!player) return;
-    player.seekTo(frame);
-    setCurrentFrame(frame);
+    if (player) {
+      player.seekTo(clamped);
+    }
+    setCurrentFrame(clamped);
   };
+
+  const isDraggingTimeline = Boolean(timelineDrag);
+  useEffect(() => {
+    if (!isDraggingTimeline) return;
+
+    const computeFrameFromX = (laneEl: HTMLElement, clientX: number) => {
+      const rect = laneEl.getBoundingClientRect();
+      const norm = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      return Math.round(norm * (latestTimingRef.current.config.durationInFrames - 1));
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const active = timelineDragRef.current;
+      if (!active) return;
+      const total = Math.max(8, latestTimingRef.current.config.durationInFrames);
+
+      if (active.kind === 'scrub') {
+        const frame = computeFrameFromX(active.laneEl, e.clientX);
+        const player = playerRef.current;
+        if (player) player.seekTo(frame);
+        setCurrentFrame(frame);
+        return;
+      }
+
+      if (!active.layerId) return;
+      const rect = active.laneEl.getBoundingClientRect();
+      const dxFrames = Math.round(((e.clientX - active.startClientX) / Math.max(1, rect.width)) * total);
+
+      if (active.kind === 'move') {
+        const nextStart = Math.max(0, Math.min(total - 8, active.origStart + dxFrames));
+        latestTimingRef.current.onUpdateLayerTiming(
+          active.layerId,
+          { startFrame: nextStart },
+          false
+        );
+      } else if (active.kind === 'resize') {
+        const nextDur = Math.max(8, Math.min(total - active.origStart, active.origDuration + dxFrames));
+        latestTimingRef.current.onUpdateLayerTiming(
+          active.layerId,
+          { durationFrames: nextDur },
+          false
+        );
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      const active = timelineDragRef.current;
+      setTimelineDrag(null);
+      if (!active) return;
+      const total = Math.max(8, latestTimingRef.current.config.durationInFrames);
+
+      if (active.kind === 'scrub') {
+        const frame = computeFrameFromX(active.laneEl, e.clientX);
+        const player = playerRef.current;
+        if (player) player.seekTo(frame);
+        setCurrentFrame(frame);
+        return;
+      }
+
+      if (!active.layerId) return;
+      const rect = active.laneEl.getBoundingClientRect();
+      const dxFrames = Math.round(((e.clientX - active.startClientX) / Math.max(1, rect.width)) * total);
+
+      if (active.kind === 'move') {
+        const nextStart = Math.max(0, Math.min(total - 8, active.origStart + dxFrames));
+        latestTimingRef.current.onUpdateLayerTiming(
+          active.layerId,
+          { startFrame: nextStart },
+          true
+        );
+      } else if (active.kind === 'resize') {
+        const nextDur = Math.max(8, Math.min(total - active.origStart, active.origDuration + dxFrames));
+        latestTimingRef.current.onUpdateLayerTiming(
+          active.layerId,
+          { durationFrames: nextDur },
+          true
+        );
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [isDraggingTimeline]);
 
   const orderedLayers = [...layers].sort((a, b) => a.zIndex - b.zIndex);
 
@@ -214,7 +324,7 @@ export const RemotionStage: React.FC<RemotionStageProps> = ({
             <button
               type="button"
               onClick={() => onApplyStagger(config.staggerFrames)}
-              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-700 dark:bg-[#151820] dark:hover:bg-[#1E222D] dark:text-zinc-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="hidden xl:flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-700 dark:bg-[#151820] dark:hover:bg-[#1E222D] dark:text-zinc-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
               <span>Stagger {config.staggerFrames}f</span>
@@ -237,15 +347,27 @@ export const RemotionStage: React.FC<RemotionStageProps> = ({
                 </button>
               </div>
             ) : (
-              <button
-                type="button"
-                disabled={layers.filter((l) => l.visible && l.previewDataUrl).length === 0}
-                onClick={onExportMp4}
-                className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950 disabled:opacity-40 font-semibold text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Video className="w-3.5 h-3.5" />
-                <span>Download MP4</span>
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                <select
+                  aria-label="Video export format"
+                  value={exportFormat}
+                  onChange={(e) => setExportFormat(e.target.value as VideoExportFormat)}
+                  className="px-2 py-1 rounded-lg bg-zinc-100 dark:bg-[#151820] border border-zinc-200 dark:border-white/[0.08] text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:border-orange-500 focus:outline-none cursor-pointer"
+                >
+                  <option value="mp4">MP4</option>
+                  <option value="webm">WebM α</option>
+                  <option value="gif">GIF</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={layers.filter((l) => l.visible && l.previewDataUrl).length === 0}
+                  onClick={() => onExportVideo(exportFormat)}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950 disabled:opacity-40 font-semibold text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  <span>Export {exportFormat.toUpperCase()}</span>
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -366,11 +488,49 @@ export const RemotionStage: React.FC<RemotionStageProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto px-3 sm:px-4 py-2 space-y-1">
+          {/* Interactive Timeline Ruler for Direct Scrubbing */}
+          <div className="flex items-center gap-2 sm:gap-3 h-5 px-2 select-none">
+            <span className="w-24 sm:w-44 text-[10px] font-mono uppercase tracking-wider text-zinc-400 shrink-0">
+              Drag bar or ruler
+            </span>
+            <div
+              data-testid="timeline-ruler"
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                const laneEl = e.currentTarget;
+                const rect = laneEl.getBoundingClientRect();
+                const norm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                seekToFrame(norm * (config.durationInFrames - 1));
+                setTimelineDrag({
+                  kind: 'scrub',
+                  laneEl,
+                  startClientX: e.clientX,
+                  origStart: 0,
+                  origDuration: 0,
+                });
+              }}
+              className="flex-1 h-4 bg-zinc-100 dark:bg-[#14171F] rounded relative cursor-ew-resize flex items-center justify-between px-1.5 text-[10px] font-mono text-zinc-500"
+            >
+              <span>0f</span>
+              <span>{Math.round(config.durationInFrames * 0.25)}f</span>
+              <span>{Math.round(config.durationInFrames * 0.5)}f</span>
+              <span>{Math.round(config.durationInFrames * 0.75)}f</span>
+              <span>{config.durationInFrames}f</span>
+              <div
+                style={{ left: `${(currentFrame / Math.max(1, config.durationInFrames)) * 100}%` }}
+                className="absolute top-0 bottom-0 w-0.5 bg-orange-500 pointer-events-none"
+              />
+            </div>
+            <div className="w-16 shrink-0" aria-hidden="true" />
+          </div>
+
           {orderedLayers.map((layer) => {
-            const startPct = (layer.motion.startFrame / config.durationInFrames) * 100;
+            const total = Math.max(1, config.durationInFrames);
+            const startPct = (layer.motion.startFrame / total) * 100;
             const widthPct = Math.max(
-              8,
-              Math.min(100 - startPct, (layer.motion.durationFrames / config.durationInFrames) * 100)
+              4,
+              Math.min(100 - startPct, (layer.motion.durationFrames / total) * 100)
             );
             const isSelected = layer.id === selectedLayerId;
 
@@ -390,22 +550,69 @@ export const RemotionStage: React.FC<RemotionStageProps> = ({
                 >
                   {layer.name}
                 </button>
-                <div className="flex-1 h-2.5 bg-zinc-200 dark:bg-[#151820] rounded-full relative overflow-hidden">
+                <div
+                  onPointerDown={(e) => {
+                    if (e.button !== 0 || e.target !== e.currentTarget) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const norm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                    seekToFrame(norm * (config.durationInFrames - 1));
+                  }}
+                  className="flex-1 h-4 bg-zinc-200/80 dark:bg-[#151820] rounded-full relative overflow-hidden select-none cursor-pointer"
+                >
                   <div
+                    data-testid={`timeline-bar-${layer.id}`}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      e.preventDefault();
+                      onSelectLayer(layer.id);
+                      const laneEl = e.currentTarget.parentElement;
+                      if (!laneEl) return;
+                      setTimelineDrag({
+                        kind: 'move',
+                        layerId: layer.id,
+                        laneEl,
+                        startClientX: e.clientX,
+                        origStart: layer.motion.startFrame,
+                        origDuration: layer.motion.durationFrames,
+                      });
+                    }}
                     style={{
                       left: `${startPct}%`,
                       width: `${widthPct}%`,
                     }}
-                    className={`absolute top-0 bottom-0 rounded-full ${
-                      isSelected ? 'bg-orange-500' : 'bg-zinc-400 dark:bg-zinc-500/75'
+                    className={`absolute top-0.5 bottom-0.5 rounded-full cursor-grab active:cursor-grabbing flex items-center justify-end ${
+                      isSelected ? 'bg-orange-500' : 'bg-zinc-400 dark:bg-zinc-500/80 hover:bg-zinc-500'
                     }`}
-                  />
+                  >
+                    <div
+                      data-testid={`timeline-resize-${layer.id}`}
+                      title="Drag to resize layer animation duration"
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.stopPropagation();
+                        e.preventDefault();
+                        onSelectLayer(layer.id);
+                        const laneEl = e.currentTarget.parentElement?.parentElement;
+                        if (!laneEl) return;
+                        setTimelineDrag({
+                          kind: 'resize',
+                          layerId: layer.id,
+                          laneEl,
+                          startClientX: e.clientX,
+                          origStart: layer.motion.startFrame,
+                          origDuration: layer.motion.durationFrames,
+                        });
+                      }}
+                      className="w-2 h-full rounded-r-full bg-black/20 hover:bg-black/40 cursor-ew-resize shrink-0"
+                    />
+                  </div>
                   <div
-                    style={{ left: `${(currentFrame / config.durationInFrames) * 100}%` }}
+                    style={{ left: `${(currentFrame / total) * 100}%` }}
                     className="absolute top-0 bottom-0 w-px bg-zinc-900 dark:bg-white pointer-events-none"
                   />
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex items-center gap-1 w-16 justify-end shrink-0">
                   <label className="sr-only" htmlFor={`start-frame-${layer.id}`}>
                     Start frame for {layer.name}
                   </label>
@@ -413,10 +620,14 @@ export const RemotionStage: React.FC<RemotionStageProps> = ({
                     id={`start-frame-${layer.id}`}
                     type="number"
                     min={0}
-                    max={config.durationInFrames - 10}
+                    max={config.durationInFrames - 8}
                     value={layer.motion.startFrame}
                     onChange={(e) =>
-                      onUpdateLayerStartFrame(layer.id, Math.max(0, Number(e.target.value)))
+                      onUpdateLayerTiming(
+                        layer.id,
+                        { startFrame: Math.max(0, Number(e.target.value)) },
+                        true
+                      )
                     }
                     className="w-12 px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-[#151820] border border-zinc-200 dark:border-white/[0.07] text-xs font-mono text-zinc-900 dark:text-zinc-200 text-right focus:border-orange-500 focus:outline-none tabular-nums"
                   />
