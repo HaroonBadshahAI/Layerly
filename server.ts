@@ -10,7 +10,10 @@ import { promisify } from 'util';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type, type GenerateContentParameters } from '@google/genai';
 import { parseGeminiApiError } from './src/utils/aiErrors';
-import { parseFfmpegProgressFrame } from './src/utils/videoExportHelpers';
+import {
+  parseFfmpegProgressEnd,
+  parseFfmpegProgressFrame,
+} from './src/utils/videoExportHelpers';
 
 const execFileAsync = promisify(execFile);
 
@@ -442,17 +445,32 @@ Requirements:
   function runFfmpegWithProgress(
     args: string[],
     onFrame?: (frame: number) => void,
-    onChild?: (child: ChildProcess) => void
+    onChild?: (child: ChildProcess) => void,
+    onMuxingMetadata?: () => void
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       const child = spawn('ffmpeg', args);
       onChild?.(child);
       let stderrTail = '';
+      let stdoutBuffer = '';
 
-      child.stdout?.on('data', (chunk: Buffer) => {
-        const parsedFrame = parseFfmpegProgressFrame(chunk.toString('utf8'));
+      const processLines = (text: string) => {
+        const parsedFrame = parseFfmpegProgressFrame(text);
         if (parsedFrame !== null) {
           onFrame?.(parsedFrame);
+        }
+        if (parseFfmpegProgressEnd(text)) {
+          onMuxingMetadata?.();
+        }
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdoutBuffer += chunk.toString('utf8');
+        const lastNewline = stdoutBuffer.lastIndexOf('\n');
+        if (lastNewline >= 0) {
+          const complete = stdoutBuffer.slice(0, lastNewline + 1);
+          stdoutBuffer = stdoutBuffer.slice(lastNewline + 1);
+          processLines(complete);
         }
       });
 
@@ -465,6 +483,9 @@ Requirements:
       });
 
       child.on('close', (code) => {
+        if (stdoutBuffer.trim()) {
+          processLines(stdoutBuffer);
+        }
         if (code === 0) {
           resolve();
         } else {
@@ -475,6 +496,8 @@ Requirements:
     });
   }
 
+  type ServerEncodePhase = 'uploading' | 'palette' | 'encoding' | 'metadata' | 'done' | 'error' | 'cancelled';
+
   async function encodeJobOnDisk(params: {
     tmpDir: string;
     format: 'mp4' | 'webm' | 'gif';
@@ -482,15 +505,17 @@ Requirements:
     ext: 'png' | 'jpg';
     transparent: boolean;
     onFrame?: (frame: number) => void;
+    onPhase?: (phase: ServerEncodePhase) => void;
     onChild?: (child: ChildProcess) => void;
   }): Promise<{ outputPath: string; contentType: string; defaultFilename: string }> {
-    const { tmpDir, format, fps, ext, transparent, onFrame, onChild } = params;
+    const { tmpDir, format, fps, ext, transparent, onFrame, onPhase, onChild } = params;
     const safeFps = Math.max(10, Math.min(60, Math.round(Number(fps) || 30)));
     const inputPattern = path.join(tmpDir, `frame_%04d.${ext}`);
 
     if (format === 'webm') {
       const outWebm = path.join(tmpDir, 'animation.webm');
       const pixFmt = transparent && ext === 'png' ? 'yuva420p' : 'yuv420p';
+      onPhase?.('encoding');
       await runFfmpegWithProgress(
         [
           '-y',
@@ -519,8 +544,10 @@ Requirements:
           outWebm,
         ],
         onFrame,
-        onChild
+        onChild,
+        () => onPhase?.('metadata')
       );
+      onPhase?.('metadata');
       return {
         outputPath: outWebm,
         contentType: 'video/webm',
@@ -532,6 +559,7 @@ Requirements:
       const gifFps = Math.min(20, safeFps);
       const palettePath = path.join(tmpDir, 'palette.png');
       const outGif = path.join(tmpDir, 'animation.gif');
+      onPhase?.('palette');
       await runFfmpegWithProgress(
         [
           '-y',
@@ -546,6 +574,7 @@ Requirements:
         undefined,
         onChild
       );
+      onPhase?.('encoding');
       await runFfmpegWithProgress(
         [
           '-y',
@@ -562,8 +591,10 @@ Requirements:
           outGif,
         ],
         onFrame,
-        onChild
+        onChild,
+        () => onPhase?.('metadata')
       );
+      onPhase?.('metadata');
       return {
         outputPath: outGif,
         contentType: 'image/gif',
@@ -572,6 +603,7 @@ Requirements:
     }
 
     const outMp4 = path.join(tmpDir, 'animation.mp4');
+    onPhase?.('encoding');
     await runFfmpegWithProgress(
       [
         '-y',
@@ -594,8 +626,10 @@ Requirements:
         outMp4,
       ],
       onFrame,
-      onChild
+      onChild,
+      () => onPhase?.('metadata')
     );
+    onPhase?.('metadata');
     return {
       outputPath: outMp4,
       contentType: 'video/mp4',
@@ -614,6 +648,7 @@ Requirements:
     totalFrames: number;
     encodedFrame: number;
     status: 'uploading' | 'encoding' | 'done' | 'error' | 'cancelled';
+    phase: ServerEncodePhase;
     outputPath?: string;
     contentType?: string;
     error?: string;
@@ -678,9 +713,13 @@ Requirements:
         totalFrames: Math.max(1, Math.round(Number(totalFrames) || 1)),
         encodedFrame: 0,
         status: 'uploading',
+        phase: 'uploading',
         createdAt: Date.now(),
       };
       exportJobs.set(jobId, job);
+      console.info(
+        `[VideoExportServer] Started job=${jobId} format=${safeFormat} totalFrames=${job.totalFrames} fps=${job.fps} ext=${safeExt}`
+      );
       res.json({ jobId });
     } catch (error) {
       res.status(500).json({
@@ -733,6 +772,7 @@ Requirements:
     }
 
     job.status = 'encoding';
+    job.phase = job.format === 'gif' ? 'palette' : 'encoding';
     job.encodedFrame = 0;
 
     void encodeJobOnDisk({
@@ -744,6 +784,11 @@ Requirements:
       onFrame: (frame) => {
         job.encodedFrame = Math.max(job.encodedFrame, frame);
       },
+      onPhase: (phase) => {
+        if (job.status !== 'cancelled') {
+          job.phase = phase;
+        }
+      },
       onChild: (child) => {
         job.child = child;
       },
@@ -753,15 +798,21 @@ Requirements:
         job.outputPath = result.outputPath;
         job.contentType = result.contentType;
         job.encodedFrame = job.totalFrames;
+        job.phase = 'done';
         job.status = 'done';
+        console.info(
+          `[VideoExportServer] Completed job=${job.id} format=${job.format} elapsedMs=${Date.now() - job.createdAt}`
+        );
       })
       .catch((err) => {
         if (job.status === 'cancelled') return;
         job.status = 'error';
+        job.phase = 'error';
         job.error = err instanceof Error ? err.message : 'Video encoding failed.';
+        console.error(`[VideoExportServer] Error job=${job.id}: ${job.error}`);
       });
 
-    return res.json({ ok: true, status: 'encoding' });
+    return res.json({ ok: true, status: 'encoding', phase: job.phase });
   });
 
   app.get('/api/export/video/status/:jobId', (req, res) => {
@@ -771,6 +822,7 @@ Requirements:
     }
     return res.json({
       status: job.status,
+      phase: job.phase,
       encodedFrame: job.encodedFrame,
       totalFrames: job.totalFrames,
       error: job.error,

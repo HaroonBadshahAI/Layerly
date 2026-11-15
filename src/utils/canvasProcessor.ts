@@ -22,6 +22,7 @@ import {
 } from './segmentation';
 import { analyzeLayersToCodeSpec } from './imageToCode';
 import { generateRemotionCode, sanitizeLayerFilename } from './remotionCodegen';
+import { readJsHeapMemoryMb, type ExportStageDetail } from './videoExportHelpers';
 import {
   applyLayerMasksToRgba,
   computeBrushEdgeMap,
@@ -448,39 +449,85 @@ export function downloadDataUrl(dataUrl: string, filename: string): void {
   link.click();
   setTimeout(() => {
     link.remove();
-  }, 250);
+  }, 300);
   if (shouldRevoke) {
-    setTimeout(() => URL.revokeObjectURL(href), 10000);
+    setTimeout(() => URL.revokeObjectURL(href), 15000);
   }
 }
 
 export async function exportRemotionZipBundle(
   layers: ExtractedLayer[],
   config: CompositionConfig,
-  projectName: string
+  projectName: string,
+  onDetail?: (detail: ExportStageDetail) => void
 ): Promise<void> {
-  const zip = new JSZip();
-  const layersFolder = zip.folder('public/layers');
+  const startedAt = performance.now();
   const activeLayers = [...layers]
     .filter((l) => l.visible && l.previewDataUrl)
     .sort((a, b) => a.zIndex - b.zIndex);
 
-  await Promise.all(
-    activeLayers.map(async (layer, idx) => {
-      if (!layer.previewDataUrl || !layersFolder) return;
-      const filename = sanitizeLayerFilename(layer.name, idx);
-      if (layer.previewDataUrl.startsWith('data:')) {
-        const base64 = layer.previewDataUrl.split(',')[1];
-        if (base64) {
-          layersFolder.file(filename, base64, { base64: true });
-        }
-      } else {
-        const response = await fetch(layer.previewDataUrl);
-        const buf = await response.arrayBuffer();
-        layersFolder.file(filename, buf);
+  if (activeLayers.length === 0) {
+    throw new Error('No visible layers available to package into ZIP.');
+  }
+
+  const emit = (partial: Omit<ExportStageDetail, 'kind' | 'formatLabel' | 'memoryMb' | 'elapsedMs'>) => {
+    onDetail?.({
+      kind: 'zip',
+      formatLabel: 'ZIP',
+      memoryMb: readJsHeapMemoryMb(),
+      elapsedMs: Math.round(performance.now() - startedAt),
+      ...partial,
+    });
+  };
+
+  emit({
+    step: 'preparing',
+    pct: 5,
+    title: 'Collecting Layer PNGs',
+    detail: `Preparing ${activeLayers.length} transparent PNG assets...`,
+    frameCurrent: 0,
+    frameTotal: activeLayers.length,
+  });
+
+  const zip = new JSZip();
+  const layersFolder = zip.folder('public/layers');
+
+  for (let idx = 0; idx < activeLayers.length; idx++) {
+    const layer = activeLayers[idx];
+    if (!layer.previewDataUrl || !layersFolder) continue;
+    const filename = sanitizeLayerFilename(layer.name, idx);
+    if (layer.previewDataUrl.startsWith('data:')) {
+      const base64 = layer.previewDataUrl.split(',')[1];
+      if (base64) {
+        layersFolder.file(filename, base64, { base64: true });
       }
-    })
-  );
+    } else {
+      const response = await fetch(layer.previewDataUrl);
+      if (!response.ok) {
+        throw new Error(`Failed reading layer asset "${layer.name}" for ZIP archive.`);
+      }
+      const buf = await response.arrayBuffer();
+      layersFolder.file(filename, buf);
+    }
+
+    emit({
+      step: 'preparing',
+      pct: 5 + Math.round(((idx + 1) / activeLayers.length) * 20),
+      title: 'Collecting Layer PNGs',
+      detail: `Added asset ${idx + 1} / ${activeLayers.length} (${filename})`,
+      frameCurrent: idx + 1,
+      frameTotal: activeLayers.length,
+    });
+  }
+
+  emit({
+    step: 'metadata',
+    pct: 28,
+    title: 'Writing Remotion Code & Manifest',
+    detail: 'Generating src/LayerMotionScene.tsx and layers-manifest.json...',
+    frameCurrent: activeLayers.length,
+    frameTotal: activeLayers.length,
+  });
 
   const tsxCode = generateRemotionCode(layers, config);
   zip.file('src/LayerMotionScene.tsx', tsxCode);
@@ -506,10 +553,52 @@ export async function exportRemotionZipBundle(
     )
   );
 
-  const blob = await zip.generateAsync({ type: 'blob' });
+  let lastZipPct = 30;
+  const blob = await zip.generateAsync(
+    {
+      type: 'blob',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    },
+    (meta) => {
+      const nextPct = 30 + Math.round((meta.percent / 100) * 65);
+      if (nextPct !== lastZipPct) {
+        lastZipPct = nextPct;
+        emit({
+          step: 'compressing',
+          pct: nextPct,
+          title: 'Compressing ZIP Archive',
+          detail: `Deflating archive (${Math.round(meta.percent)}%)${meta.currentFile ? ` · ${meta.currentFile}` : ''}`,
+          frameCurrent: activeLayers.length,
+          frameTotal: activeLayers.length,
+        });
+      }
+    }
+  );
+
+  const safeZipName = `${projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'layer-motion-project'}-remotion-pack.zip`;
+
+  emit({
+    step: 'downloading',
+    pct: 97,
+    title: 'Downloading ZIP Pack',
+    detail: `Saving ${safeZipName} (${Math.round(blob.size / 1024)} KB)...`,
+    frameCurrent: activeLayers.length,
+    frameTotal: activeLayers.length,
+  });
+
   const blobUrl = URL.createObjectURL(blob);
-  downloadDataUrl(blobUrl, `${projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-remotion-pack.zip`);
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+  downloadDataUrl(blobUrl, safeZipName);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+
+  emit({
+    step: 'done',
+    pct: 100,
+    title: 'ZIP Pack Exported',
+    detail: `Downloaded ${safeZipName} (${Math.round(blob.size / 1024)} KB)`,
+    frameCurrent: activeLayers.length,
+    frameTotal: activeLayers.length,
+  });
 }
 
 export function analyzeSourceToCodeSpec(

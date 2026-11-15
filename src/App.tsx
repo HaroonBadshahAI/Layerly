@@ -59,6 +59,7 @@ import {
 import { generateRealCodeFromSpec, type CodeOutputFormat } from './utils/imageToCode';
 import { parseGeminiApiError } from './utils/aiErrors';
 import { exportCompositionVideo, type VideoExportFormat } from './utils/videoRenderer';
+import type { ExportStageDetail } from './utils/videoExportHelpers';
 import { sanitizeLayerFilename } from './utils/remotionCodegen';
 import { computeAlignBox, type AlignOperation } from './utils/canvasGuides';
 import { buildMergedLayerRecord, duplicateLayerRecord } from './utils/layerOps';
@@ -274,6 +275,8 @@ export default function App() {
   const [isExportingMp4, setIsExportingMp4] = useState(false);
   const [mp4Progress, setMp4Progress] = useState(0);
   const [mp4Phase, setMp4Phase] = useState('');
+  const [exportDetail, setExportDetail] = useState<ExportStageDetail | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const mp4AbortRef = useRef<AbortController | null>(null);
 
   const [codeTheme, setCodeTheme] = useState<MotionStyleTheme>('clean-ui');
@@ -564,8 +567,8 @@ export default function App() {
         });
         setSourceLoadVersion((v) => v + 1);
 
-        // Pre-sync source buffer & prewarm RAG superpixels in background worker
-        void segmentationWorkerClient.ensureSourceSynced(sampleId, loaded, true);
+        // Pre-sync source buffer in background worker without blocking initial exports
+        void segmentationWorkerClient.ensureSourceSynced(sampleId, loaded, false);
 
         const nextConfig: CompositionConfig = {
           ...historyRef.current.present.compConfig,
@@ -719,7 +722,7 @@ export default function App() {
           void segmentationWorkerClient.ensureSourceSynced(
             saved.activeSampleId,
             loaded,
-            true
+            false
           );
 
           resetStudioSnapshot({
@@ -2121,7 +2124,7 @@ export default function App() {
         height: loaded.height,
       });
       setSourceLoadVersion((v) => v + 1);
-      void segmentationWorkerClient.ensureSourceSynced(saved.activeSampleId, loaded, true);
+      void segmentationWorkerClient.ensureSourceSynced(saved.activeSampleId, loaded, false);
 
       resetStudioSnapshot({
         layers: saved.layers,
@@ -2288,7 +2291,16 @@ export default function App() {
     setIsExportingMp4(true);
     setMp4Progress(2);
     setMp4Phase(`Preparing ${label} frames...`);
+    setExportError(null);
     setErrorBanner(null);
+    setExportDetail({
+      kind: 'video',
+      formatLabel: label,
+      step: 'preparing',
+      pct: 2,
+      title: 'Preparing Layer Assets',
+      detail: `Initializing ${label} export pipeline...`,
+    });
 
     try {
       await exportCompositionVideo({
@@ -2300,6 +2312,9 @@ export default function App() {
           setMp4Progress(pct);
           setMp4Phase(phase);
         },
+        onDetail: (detail) => {
+          setExportDetail(detail);
+        },
         signal: controller.signal,
       });
     } catch (err) {
@@ -2309,8 +2324,12 @@ export default function App() {
         msg.endsWith('export cancelled.')
       ) {
         setInfoBanner(`${label} export cancelled.`);
+        setExportDetail(null);
       } else {
-        setErrorBanner(msg || `Failed to export ${label} video.`);
+        const finalMsg = msg || `Failed to export ${label} video.`;
+        setErrorBanner(finalMsg);
+        setExportError(finalMsg);
+        setExportDetail(null);
       }
     } finally {
       if (mp4AbortRef.current === controller) {
@@ -2324,6 +2343,7 @@ export default function App() {
     mp4AbortRef.current?.abort();
     mp4AbortRef.current = null;
     setIsExportingMp4(false);
+    setExportDetail(null);
   };
 
   const handleMoveLayerZ = (id: string, direction: 'up' | 'down') => {
@@ -2793,11 +2813,12 @@ export default function App() {
         layers={layers}
         config={compConfig}
         onDownloadSingle={(layer, index) => handleDownloadLayerPng(layer, index)}
-        onDownloadZipBundle={() =>
+        onDownloadZipBundle={(onDetail) =>
           exportRemotionZipBundle(
             layers,
             compConfig,
-            sourceAsset?.name ?? 'layer-motion-project'
+            sourceAsset?.name ?? 'layer-motion-project',
+            onDetail
           )
         }
         onDownloadVideo={(format) => handleExportVideo(format)}
@@ -2805,6 +2826,9 @@ export default function App() {
         isExportingMp4={isExportingMp4}
         mp4Progress={mp4Progress}
         mp4Phase={mp4Phase}
+        exportDetail={exportDetail}
+        exportError={exportError}
+        onDismissExportError={() => setExportError(null)}
       />
     </div>
   );
