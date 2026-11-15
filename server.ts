@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import { execFile } from 'child_process';
+import { execFile, spawn, type ChildProcess } from 'child_process';
+import { randomUUID } from 'crypto';
 import express from 'express';
 import fs from 'fs/promises';
 import http from 'http';
@@ -9,6 +10,7 @@ import { promisify } from 'util';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type, type GenerateContentParameters } from '@google/genai';
 import { parseGeminiApiError } from './src/utils/aiErrors';
+import { parseFfmpegProgressFrame } from './src/utils/videoExportHelpers';
 
 const execFileAsync = promisify(execFile);
 
@@ -437,33 +439,60 @@ Requirements:
     }
   });
 
-  async function encodeExportFrames(params: {
+  function runFfmpegWithProgress(
+    args: string[],
+    onFrame?: (frame: number) => void,
+    onChild?: (child: ChildProcess) => void
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const child = spawn('ffmpeg', args);
+      onChild?.(child);
+      let stderrTail = '';
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        const parsedFrame = parseFfmpegProgressFrame(chunk.toString('utf8'));
+        if (parsedFrame !== null) {
+          onFrame?.(parsedFrame);
+        }
+      });
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000);
+      });
+
+      child.on('error', (err) => {
+        reject(err);
+      });
+
+      child.on('close', (code) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          const lastLine = stderrTail.trim().split('\n').pop() || '';
+          reject(new Error(lastLine || `ffmpeg exited with status ${code ?? 'unknown'}.`));
+        }
+      });
+    });
+  }
+
+  async function encodeJobOnDisk(params: {
+    tmpDir: string;
     format: 'mp4' | 'webm' | 'gif';
     fps: number;
-    frames: string[];
-    transparent?: boolean;
-  }): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'layermotion-video-'));
-    try {
-      const { format, fps, frames, transparent = false } = params;
-      const safeFps = Math.max(10, Math.min(60, Math.round(Number(fps) || 30)));
-      const firstIsPng = typeof frames[0] === 'string' && frames[0].startsWith('data:image/png');
-      const ext = firstIsPng ? 'png' : 'jpg';
+    ext: 'png' | 'jpg';
+    transparent: boolean;
+    onFrame?: (frame: number) => void;
+    onChild?: (child: ChildProcess) => void;
+  }): Promise<{ outputPath: string; contentType: string; defaultFilename: string }> {
+    const { tmpDir, format, fps, ext, transparent, onFrame, onChild } = params;
+    const safeFps = Math.max(10, Math.min(60, Math.round(Number(fps) || 30)));
+    const inputPattern = path.join(tmpDir, `frame_%04d.${ext}`);
 
-      await Promise.all(
-        frames.map(async (frameDataUrl, idx) => {
-          const base64 = frameDataUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-          const filePath = path.join(tmpDir, `frame_${String(idx).padStart(4, '0')}.${ext}`);
-          await fs.writeFile(filePath, Buffer.from(base64, 'base64'));
-        })
-      );
-
-      const inputPattern = path.join(tmpDir, `frame_%04d.${ext}`);
-
-      if (format === 'webm') {
-        const outWebm = path.join(tmpDir, 'animation.webm');
-        const pixFmt = transparent && firstIsPng ? 'yuva420p' : 'yuv420p';
-        await execFileAsync('ffmpeg', [
+    if (format === 'webm') {
+      const outWebm = path.join(tmpDir, 'animation.webm');
+      const pixFmt = transparent && ext === 'png' ? 'yuva420p' : 'yuv420p';
+      await runFfmpegWithProgress(
+        [
           '-y',
           '-framerate',
           String(safeFps),
@@ -471,6 +500,12 @@ Requirements:
           inputPattern,
           '-c:v',
           'libvpx-vp9',
+          '-deadline',
+          'realtime',
+          '-cpu-used',
+          '4',
+          '-row-mt',
+          '1',
           '-pix_fmt',
           pixFmt,
           '-auto-alt-ref',
@@ -479,20 +514,26 @@ Requirements:
           '0',
           '-crf',
           '30',
+          '-progress',
+          'pipe:1',
           outWebm,
-        ]);
-        return {
-          buffer: await fs.readFile(outWebm),
-          contentType: 'video/webm',
-          filename: 'layer-motion-animation.webm',
-        };
-      }
+        ],
+        onFrame,
+        onChild
+      );
+      return {
+        outputPath: outWebm,
+        contentType: 'video/webm',
+        defaultFilename: 'layer-motion-animation.webm',
+      };
+    }
 
-      if (format === 'gif') {
-        const gifFps = Math.min(20, safeFps);
-        const palettePath = path.join(tmpDir, 'palette.png');
-        const outGif = path.join(tmpDir, 'animation.gif');
-        await execFileAsync('ffmpeg', [
+    if (format === 'gif') {
+      const gifFps = Math.min(20, safeFps);
+      const palettePath = path.join(tmpDir, 'palette.png');
+      const outGif = path.join(tmpDir, 'animation.gif');
+      await runFfmpegWithProgress(
+        [
           '-y',
           '-framerate',
           String(safeFps),
@@ -501,8 +542,12 @@ Requirements:
           '-vf',
           `fps=${gifFps},palettegen=reserve_transparent=1:stats_mode=diff`,
           palettePath,
-        ]);
-        await execFileAsync('ffmpeg', [
+        ],
+        undefined,
+        onChild
+      );
+      await runFfmpegWithProgress(
+        [
           '-y',
           '-framerate',
           String(safeFps),
@@ -512,17 +557,23 @@ Requirements:
           palettePath,
           '-lavfi',
           `fps=${gifFps} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=3:alpha_threshold=128`,
+          '-progress',
+          'pipe:1',
           outGif,
-        ]);
-        return {
-          buffer: await fs.readFile(outGif),
-          contentType: 'image/gif',
-          filename: 'layer-motion-animation.gif',
-        };
-      }
+        ],
+        onFrame,
+        onChild
+      );
+      return {
+        outputPath: outGif,
+        contentType: 'image/gif',
+        defaultFilename: 'layer-motion-animation.gif',
+      };
+    }
 
-      const outMp4 = path.join(tmpDir, 'animation.mp4');
-      await execFileAsync('ffmpeg', [
+    const outMp4 = path.join(tmpDir, 'animation.mp4');
+    await runFfmpegWithProgress(
+      [
         '-y',
         '-framerate',
         String(safeFps),
@@ -530,25 +581,277 @@ Requirements:
         inputPattern,
         '-c:v',
         'libx264',
+        '-preset',
+        'veryfast',
         '-pix_fmt',
         'yuv420p',
         '-movflags',
         '+faststart',
         '-crf',
-        '18',
+        '19',
+        '-progress',
+        'pipe:1',
         outMp4,
-      ]);
+      ],
+      onFrame,
+      onChild
+    );
+    return {
+      outputPath: outMp4,
+      contentType: 'video/mp4',
+      defaultFilename: 'layer-motion-animation.mp4',
+    };
+  }
+
+  interface VideoExportJob {
+    id: string;
+    tmpDir: string;
+    format: 'mp4' | 'webm' | 'gif';
+    fps: number;
+    ext: 'png' | 'jpg';
+    transparent: boolean;
+    filename: string;
+    totalFrames: number;
+    encodedFrame: number;
+    status: 'uploading' | 'encoding' | 'done' | 'error' | 'cancelled';
+    outputPath?: string;
+    contentType?: string;
+    error?: string;
+    child?: ChildProcess;
+    createdAt: number;
+  }
+
+  const exportJobs = new Map<string, VideoExportJob>();
+
+  const cleanupExpiredJobs = async () => {
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [id, job] of exportJobs.entries()) {
+      if (job.createdAt < cutoff) {
+        exportJobs.delete(id);
+        try {
+          job.child?.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        await fs.rm(job.tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  };
+
+  // Chunked non-blocking video export lifecycle (resilient to proxy body-size & request timeout limits)
+  app.post('/api/export/video/start', async (req, res) => {
+    try {
+      await cleanupExpiredJobs();
+      const {
+        format = 'mp4',
+        fps = 30,
+        totalFrames = 1,
+        transparent = false,
+        ext = 'jpg',
+        filename,
+      } = req.body as {
+        format?: 'mp4' | 'webm' | 'gif';
+        fps?: number;
+        totalFrames?: number;
+        transparent?: boolean;
+        ext?: 'png' | 'jpg';
+        filename?: string;
+      };
+
+      const safeFormat = format === 'webm' || format === 'gif' ? format : 'mp4';
+      const safeExt = ext === 'png' ? 'png' : 'jpg';
+      const jobId = randomUUID();
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'layermotion-job-'));
+      const safeName =
+        typeof filename === 'string' && filename.trim()
+          ? path.basename(filename.trim()).replace(/[^a-zA-Z0-9._-]/g, '-')
+          : `layer-motion-animation.${safeFormat}`;
+
+      const job: VideoExportJob = {
+        id: jobId,
+        tmpDir,
+        format: safeFormat,
+        fps: Math.max(10, Math.min(60, Math.round(Number(fps) || 30))),
+        ext: safeExt,
+        transparent: Boolean(transparent),
+        filename: safeName,
+        totalFrames: Math.max(1, Math.round(Number(totalFrames) || 1)),
+        encodedFrame: 0,
+        status: 'uploading',
+        createdAt: Date.now(),
+      };
+      exportJobs.set(jobId, job);
+      res.json({ jobId });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to initialize video export job.',
+      });
+    }
+  });
+
+  app.post('/api/export/video/chunk/:jobId', async (req, res) => {
+    try {
+      const job = exportJobs.get(req.params.jobId);
+      if (!job || job.status === 'cancelled') {
+        return res.status(404).json({ error: 'Video export job not found or cancelled.' });
+      }
+      const { startIndex = 0, frames } = req.body as {
+        startIndex?: number;
+        frames?: string[];
+      };
+      if (!Array.isArray(frames) || frames.length === 0) {
+        return res.status(400).json({ error: 'No frames in chunk.' });
+      }
+
+      const baseIdx = Math.max(0, Math.round(Number(startIndex) || 0));
+      await Promise.all(
+        frames.map(async (frameDataUrl, offset) => {
+          const base64 = frameDataUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+          const filePath = path.join(
+            job.tmpDir,
+            `frame_${String(baseIdx + offset).padStart(4, '0')}.${job.ext}`
+          );
+          await fs.writeFile(filePath, Buffer.from(base64, 'base64'));
+        })
+      );
+
+      res.json({ ok: true, written: frames.length });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to write video chunk.',
+      });
+    }
+  });
+
+  app.post('/api/export/video/finish/:jobId', (req, res) => {
+    const job = exportJobs.get(req.params.jobId);
+    if (!job || job.status === 'cancelled') {
+      return res.status(404).json({ error: 'Video export job not found or cancelled.' });
+    }
+    if (job.status === 'encoding' || job.status === 'done') {
+      return res.json({ ok: true, status: job.status });
+    }
+
+    job.status = 'encoding';
+    job.encodedFrame = 0;
+
+    void encodeJobOnDisk({
+      tmpDir: job.tmpDir,
+      format: job.format,
+      fps: job.fps,
+      ext: job.ext,
+      transparent: job.transparent,
+      onFrame: (frame) => {
+        job.encodedFrame = Math.max(job.encodedFrame, frame);
+      },
+      onChild: (child) => {
+        job.child = child;
+      },
+    })
+      .then((result) => {
+        if (job.status === 'cancelled') return;
+        job.outputPath = result.outputPath;
+        job.contentType = result.contentType;
+        job.encodedFrame = job.totalFrames;
+        job.status = 'done';
+      })
+      .catch((err) => {
+        if (job.status === 'cancelled') return;
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : 'Video encoding failed.';
+      });
+
+    return res.json({ ok: true, status: 'encoding' });
+  });
+
+  app.get('/api/export/video/status/:jobId', (req, res) => {
+    const job = exportJobs.get(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Video export job not found.' });
+    }
+    return res.json({
+      status: job.status,
+      encodedFrame: job.encodedFrame,
+      totalFrames: job.totalFrames,
+      error: job.error,
+    });
+  });
+
+  app.get('/api/export/video/download/:jobId', async (req, res) => {
+    const job = exportJobs.get(req.params.jobId);
+    if (!job || job.status !== 'done' || !job.outputPath) {
+      return res.status(404).json({ error: 'Encoded video is not ready.' });
+    }
+    try {
+      const buffer = await fs.readFile(job.outputPath);
+      res.setHeader('Content-Type', job.contentType || `video/${job.format}`);
+      res.setHeader('Content-Disposition', `attachment; filename="${job.filename}"`);
+      res.send(buffer);
+      res.on('finish', () => {
+        exportJobs.delete(job.id);
+        void fs.rm(job.tmpDir, { recursive: true, force: true }).catch(() => {});
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to read encoded video.',
+      });
+    }
+  });
+
+  app.delete('/api/export/video/:jobId', async (req, res) => {
+    const job = exportJobs.get(req.params.jobId);
+    if (job) {
+      job.status = 'cancelled';
+      exportJobs.delete(job.id);
+      try {
+        job.child?.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      await fs.rm(job.tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+    res.json({ ok: true });
+  });
+
+  async function encodeExportFrames(params: {
+    format: 'mp4' | 'webm' | 'gif';
+    fps: number;
+    frames: string[];
+    transparent?: boolean;
+  }): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'layermotion-video-'));
+    try {
+      const { format, fps, frames, transparent = false } = params;
+      const firstIsPng = typeof frames[0] === 'string' && frames[0].startsWith('data:image/png');
+      const ext: 'png' | 'jpg' = firstIsPng ? 'png' : 'jpg';
+
+      await Promise.all(
+        frames.map(async (frameDataUrl, idx) => {
+          const base64 = frameDataUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+          const filePath = path.join(tmpDir, `frame_${String(idx).padStart(4, '0')}.${ext}`);
+          await fs.writeFile(filePath, Buffer.from(base64, 'base64'));
+        })
+      );
+
+      const encoded = await encodeJobOnDisk({
+        tmpDir,
+        format,
+        fps,
+        ext,
+        transparent,
+      });
+
       return {
-        buffer: await fs.readFile(outMp4),
-        contentType: 'video/mp4',
-        filename: 'layer-motion-animation.mp4',
+        buffer: await fs.readFile(encoded.outputPath),
+        contentType: encoded.contentType,
+        filename: encoded.defaultFilename,
       };
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
-  // 4. Video Export: Encodes rendered animation frames to H.264 MP4, transparent VP9 WebM, or Animated GIF
+  // 4. Single-request fallback Video Export: Encodes rendered animation frames to H.264 MP4, transparent VP9 WebM, or Animated GIF
   app.post('/api/export/video', async (req, res) => {
     try {
       const {

@@ -1,5 +1,6 @@
 import type { CompositionConfig, ExtractedLayer } from '../types/layers';
 import { computeLayerFrameTransform } from './motionMath';
+import { chunkArray, computeExportPercent } from './videoExportHelpers';
 
 function loadLayerImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -8,6 +9,22 @@ function loadLayerImage(src: string): Promise<HTMLImageElement> {
     img.onerror = () => reject(new Error('Failed to load layer asset for video export.'));
     img.src = src;
   });
+}
+
+async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const text = await res.text();
+    if (!text) return fallback;
+    try {
+      const json = JSON.parse(text) as { error?: string };
+      if (json.error) return json.error;
+    } catch {
+      // non-json proxy error page
+    }
+    return text.length > 220 ? `${fallback} (HTTP ${res.status})` : text;
+  } catch {
+    return `${fallback} (HTTP ${res.status})`;
+  }
 }
 
 export type VideoExportFormat = 'mp4' | 'webm' | 'gif';
@@ -26,7 +43,8 @@ export interface VideoExportOptions extends Mp4ExportOptions {
 
 /**
  * Renders every animation frame of the Remotion layer composition onto an HTML5 canvas
- * using identical spring/interpolate transform math and encodes it via the server.
+ * using identical spring/interpolate transform math, uploads frames in small proxy-safe chunks,
+ * and tracks live ffmpeg encoding progress before downloading the encoded file.
  */
 export async function exportCompositionVideo({
   layers,
@@ -130,7 +148,7 @@ export async function exportCompositionVideo({
 
     ctx.restore();
     frames.push(
-      encodePng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.92)
+      encodePng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.86)
     );
 
     if (frame % 6 === 0 || frame === totalFrames - 1) {
@@ -140,56 +158,158 @@ export async function exportCompositionVideo({
     }
   }
 
-  onProgress?.(
-    80,
-    format === 'webm'
-      ? 'Encoding transparent WebM...'
-      : format === 'gif'
-      ? 'Encoding palette GIF...'
-      : 'Encoding H.264 MP4...'
-  );
-
   const safeBase =
     projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') ||
     'layer-motion-animation';
+  const filename = `${safeBase}.${format}`;
 
-  const res = await fetch('/api/export/video', {
+  onProgress?.(76, 'Uploading frames...');
+  const startRes = await fetch('/api/export/video/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       format,
       fps: config.fps,
-      frames,
+      totalFrames: frames.length,
       transparent: preserveAlpha,
-      filename: `${safeBase}.${format}`,
+      ext: encodePng ? 'png' : 'jpg',
+      filename,
     }),
     signal,
   });
 
-  if (!res.ok) {
-    let errMsg = `${formatLabel} video encoding failed.`;
-    try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson.error) errMsg = errJson.error;
-    } catch {
-      // ignore non-json
-    }
-    throw new Error(errMsg);
+  if (!startRes.ok) {
+    throw new Error(await readErrorMessage(startRes, `Failed to start ${formatLabel} export.`));
   }
 
-  onProgress?.(96, `Downloading ${formatLabel}...`);
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${safeBase}.${format}`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 3000);
-  onProgress?.(100, `${formatLabel} downloaded`);
+  const { jobId } = (await startRes.json()) as { jobId: string };
+
+  const cleanupRemoteJob = () => {
+    void fetch(`/api/export/video/${encodeURIComponent(jobId)}`, { method: 'DELETE' }).catch(
+      () => {}
+    );
+  };
+  const onAbort = () => cleanupRemoteJob();
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    // Keep each chunk well below Cloud Run / proxy 32 MiB request limits (~1-2 MB per POST)
+    const batchSize = encodePng ? 4 : 10;
+    const batches = chunkArray(frames, batchSize);
+    let sentFrames = 0;
+
+    for (const batch of batches) {
+      if (signal?.aborted) {
+        throw new Error(`${formatLabel} export cancelled.`);
+      }
+      const chunkRes = await fetch(`/api/export/video/chunk/${encodeURIComponent(jobId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          startIndex: sentFrames,
+          frames: batch,
+        }),
+        signal,
+      });
+      if (!chunkRes.ok) {
+        throw new Error(
+          await readErrorMessage(chunkRes, `Failed uploading ${formatLabel} frames.`)
+        );
+      }
+      sentFrames += batch.length;
+      const pct = computeExportPercent('upload', sentFrames, frames.length);
+      onProgress?.(pct, `Uploading frames (${sentFrames}/${frames.length})...`);
+    }
+
+    const encodeLabel =
+      format === 'webm'
+        ? 'Encoding transparent WebM...'
+        : format === 'gif'
+        ? 'Encoding palette GIF...'
+        : 'Encoding H.264 MP4...';
+    onProgress?.(86, encodeLabel);
+
+    const finishRes = await fetch(`/api/export/video/finish/${encodeURIComponent(jobId)}`, {
+      method: 'POST',
+      signal,
+    });
+    if (!finishRes.ok) {
+      throw new Error(await readErrorMessage(finishRes, `${formatLabel} encoding failed.`));
+    }
+
+    const pollDeadline = Date.now() + 5 * 60 * 1000;
+    while (true) {
+      if (signal?.aborted) {
+        throw new Error(`${formatLabel} export cancelled.`);
+      }
+      if (Date.now() > pollDeadline) {
+        throw new Error(`${formatLabel} encoding timed out.`);
+      }
+      await new Promise((r) => setTimeout(r, 350));
+      if (signal?.aborted) {
+        throw new Error(`${formatLabel} export cancelled.`);
+      }
+
+      const statusRes = await fetch(`/api/export/video/status/${encodeURIComponent(jobId)}`, {
+        signal,
+      });
+      if (!statusRes.ok) {
+        throw new Error(await readErrorMessage(statusRes, `Lost ${formatLabel} export status.`));
+      }
+      const statusJson = (await statusRes.json()) as {
+        status: 'uploading' | 'encoding' | 'done' | 'error' | 'cancelled';
+        encodedFrame: number;
+        totalFrames: number;
+        error?: string;
+      };
+
+      if (statusJson.status === 'error') {
+        throw new Error(statusJson.error || `${formatLabel} video encoding failed.`);
+      }
+      if (statusJson.status === 'done') {
+        break;
+      }
+
+      const encPct = computeExportPercent(
+        'encode',
+        statusJson.encodedFrame,
+        statusJson.totalFrames
+      );
+      onProgress?.(
+        encPct,
+        statusJson.encodedFrame > 0
+          ? `${encodeLabel} (${statusJson.encodedFrame}/${statusJson.totalFrames})`
+          : encodeLabel
+      );
+    }
+
+    onProgress?.(97, `Downloading ${formatLabel}...`);
+    const dlRes = await fetch(`/api/export/video/download/${encodeURIComponent(jobId)}`, {
+      signal,
+    });
+    if (!dlRes.ok) {
+      throw new Error(await readErrorMessage(dlRes, `Failed to download ${formatLabel}.`));
+    }
+
+    const blob = await dlRes.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    onProgress?.(100, `${formatLabel} downloaded`);
+  } catch (err) {
+    cleanupRemoteJob();
+    throw err;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function exportCompositionToMp4(options: Mp4ExportOptions): Promise<void> {
   return exportCompositionVideo({ ...options, format: 'mp4' });
 }
+
