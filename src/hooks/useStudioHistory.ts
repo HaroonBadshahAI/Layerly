@@ -24,19 +24,23 @@ function blurIfDisabled(): void {
 export function useStudioHistory<T>(
   initialState: T,
   areEqual: (a: T, b: T) => boolean,
-  onHistoryJump?: () => void
+  onHistoryJump?: () => void,
+  locked = false
 ) {
   const [history, setHistory] = useState<HistoryState<T>>(() =>
     createHistory(initialState)
   );
   const historyRef = useRef(history);
   historyRef.current = history;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
 
   const commitSnapshot = useCallback(
     (
       updater: (curr: T) => T,
       options?: PushHistoryOptions<T>
     ) => {
+      if (lockedRef.current) return;
       setHistory((prev) => {
         const nextSnap = updater(prev.present);
         const nextHistory = pushHistory(prev, nextSnap, {
@@ -51,6 +55,7 @@ export function useStudioHistory<T>(
   );
 
   const previewSnapshot = useCallback((updater: (curr: T) => T) => {
+    if (lockedRef.current) return;
     setHistory((prev) => {
       const nextSnap = updater(prev.present);
       const nextHistory = replacePresent(prev, nextSnap);
@@ -67,6 +72,7 @@ export function useStudioHistory<T>(
 
   const replaceWithBasePush = useCallback(
     (baseSnap: T, nextSnap: T) => {
+      if (lockedRef.current) return;
       setHistory((prev) => {
         const restored = { ...prev, present: baseSnap };
         const pushed = pushHistory(restored, nextSnap, { areEqual });
@@ -78,7 +84,7 @@ export function useStudioHistory<T>(
   );
 
   const handleUndo = useCallback(() => {
-    if (!hasUndo(historyRef.current)) return;
+    if (lockedRef.current || !hasUndo(historyRef.current)) return;
     onHistoryJump?.();
     setHistory((prev) => {
       const next = undoHistory(prev);
@@ -89,7 +95,7 @@ export function useStudioHistory<T>(
   }, [onHistoryJump]);
 
   const handleRedo = useCallback(() => {
-    if (!hasRedo(historyRef.current)) return;
+    if (lockedRef.current || !hasRedo(historyRef.current)) return;
     onHistoryJump?.();
     setHistory((prev) => {
       const next = redoHistory(prev);
@@ -101,6 +107,7 @@ export function useStudioHistory<T>(
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (lockedRef.current) return;
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (target) {

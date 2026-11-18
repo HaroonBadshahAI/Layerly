@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMergedLayerRecord, duplicateLayerRecord } from './layerOps';
+import { buildMergedLayerRecord, duplicateLayerRecord, filterLayersByName } from './layerOps';
 import { createMaskRegionFromFullMask, decodeMaskRegionIntoBox } from './layerMasks';
 import type { PersistedLayer } from '../types/layers';
 
@@ -120,3 +120,29 @@ test('buildMergedLayerRecord combines 2+ layers masks into union bbox and merged
     null
   );
 });
+
+test('filterLayersByName filters case-insensitively and handles whitespace and no-match queries', () => {
+  const layers = [
+    makeSampleLayer('1', 'UI Container Card', { x: 0, y: 0, width: 10, height: 10 }, 1),
+    makeSampleLayer('2', 'Hero Airplane', { x: 0, y: 0, width: 10, height: 10 }, 2),
+    makeSampleLayer('3', 'Backing Card', { x: 0, y: 0, width: 10, height: 10 }, 3),
+  ];
+
+  assert.equal(filterLayersByName(layers, '').length, 3);
+  assert.equal(filterLayersByName(layers, '   ').length, 3);
+
+  const cardMatches = filterLayersByName(layers, '  card ');
+  assert.deepEqual(
+    cardMatches.map((l) => l.id),
+    ['1', '3']
+  );
+
+  const heroMatches = filterLayersByName(layers, 'AIRPLANE');
+  assert.deepEqual(
+    heroMatches.map((l) => l.id),
+    ['2']
+  );
+
+  assert.deepEqual(filterLayersByName(layers, 'nonexistent'), []);
+});
+

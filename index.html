@@ -3,6 +3,84 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function () {
+        var rawDefineProperty = Object.defineProperty;
+        function toWritableFetchDescriptor(desc) {
+          if (!desc || desc.configurable === false) return desc;
+          if (typeof desc.get === 'function' && typeof desc.set !== 'function') {
+            var origGet = desc.get;
+            var override;
+            return {
+              configurable: true,
+              enumerable: desc.enumerable !== false,
+              get: function () {
+                return override !== undefined ? override : origGet.call(this);
+              },
+              set: function (fn) {
+                override = fn;
+              },
+            };
+          }
+          if ('value' in desc && desc.writable === false) {
+            return {
+              configurable: true,
+              enumerable: desc.enumerable !== false,
+              writable: true,
+              value: desc.value,
+            };
+          }
+          return desc;
+        }
+        function patchFetchDescriptor(target) {
+          if (!target) return;
+          try {
+            var desc = Object.getOwnPropertyDescriptor(target, 'fetch');
+            if (
+              desc &&
+              desc.configurable !== false &&
+              ((typeof desc.get === 'function' && typeof desc.set !== 'function') ||
+                ('value' in desc && desc.writable === false))
+            ) {
+              rawDefineProperty.call(Object, target, 'fetch', toWritableFetchDescriptor(desc));
+            }
+          } catch (_) {}
+        }
+        try {
+          Object.defineProperty = function (target, prop, desc) {
+            if (
+              prop === 'fetch' &&
+              (target === window ||
+                (typeof Window !== 'undefined' && target === Window.prototype) ||
+                target === globalThis)
+            ) {
+              desc = toWritableFetchDescriptor(desc);
+            }
+            return rawDefineProperty.call(Object, target, prop, desc);
+          };
+        } catch (_) {}
+        patchFetchDescriptor(window);
+        patchFetchDescriptor(typeof Window !== 'undefined' ? Window.prototype : null);
+        window.addEventListener(
+          'error',
+          function (e) {
+            var msg = String((e && e.message) || '');
+            var src = String((e && e.filename) || '');
+            if (
+              msg.indexOf('Cannot set property fetch of #<Window>') !== -1 ||
+              (src.indexOf('chrome-extension://') === 0 &&
+                msg.indexOf('Cannot set property fetch') !== -1)
+            ) {
+              patchFetchDescriptor(window);
+              patchFetchDescriptor(typeof Window !== 'undefined' ? Window.prototype : null);
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
     <title>LayerMotion — AI Layer Auto-Crop & Remotion Studio</title>
     <meta name="description" content="Auto-crop UI elements, geometric shapes, and objects into transparent layers with Smart Selection and live Remotion motion preview." />
     <meta property="og:title" content="LayerMotion — AI Layer Auto-Crop & Remotion Studio" />

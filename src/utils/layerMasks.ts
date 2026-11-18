@@ -224,6 +224,7 @@ export function findEnclosedChildLayers(
 ): ExtractedLayer[] {
   const outerArea = Math.max(1, outerBox.width * outerBox.height);
   const enclosed: ExtractedLayer[] = [];
+  const margin = 8;
 
   for (const candidate of existingLayers) {
     if (!candidate.visible || candidate.isParentBase) continue;
@@ -232,6 +233,17 @@ export function findEnclosedChildLayers(
     const candArea = Math.max(1, candidate.bbox.width * candidate.bbox.height);
     if (candArea >= outerArea * 0.85) continue;
 
+    // Require candidate box to lie inside outerBox (with small edge tolerance)
+    // so stacked backing cards sticking out behind a container card aren't treated as foreground children
+    if (
+      candidate.bbox.x < outerBox.x - margin ||
+      candidate.bbox.y < outerBox.y - margin ||
+      candidate.bbox.x + candidate.bbox.width > outerBox.x + outerBox.width + margin ||
+      candidate.bbox.y + candidate.bbox.height > outerBox.y + outerBox.height + margin
+    ) {
+      continue;
+    }
+
     const ix1 = Math.max(outerBox.x, candidate.bbox.x);
     const iy1 = Math.max(outerBox.y, candidate.bbox.y);
     const ix2 = Math.min(outerBox.x + outerBox.width, candidate.bbox.x + candidate.bbox.width);
@@ -239,7 +251,7 @@ export function findEnclosedChildLayers(
     if (ix2 <= ix1 || iy2 <= iy1) continue;
 
     const interArea = (ix2 - ix1) * (iy2 - iy1);
-    if (interArea >= candArea * 0.55) {
+    if (interArea >= candArea * 0.75) {
       enclosed.push(candidate);
     }
   }

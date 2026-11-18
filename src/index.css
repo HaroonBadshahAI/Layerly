@@ -82,3 +82,139 @@ html.dark ::-webkit-scrollbar-thumb {
 html.dark ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.28);
 }
+
+@keyframes exportScanSweep {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.75;
+  }
+  85% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translateY(380%);
+    opacity: 0;
+  }
+}
+
+@keyframes exportLockNudge {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-5px);
+  }
+  45% {
+    transform: translateX(5px);
+  }
+  70% {
+    transform: translateX(-3px);
+  }
+  85% {
+    transform: translateX(3px);
+  }
+}
+
+@keyframes exportBeamSlide {
+  0% {
+    transform: translateX(-60%);
+    opacity: 0.2;
+  }
+  50% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateX(160%);
+    opacity: 0.2;
+  }
+}
+
+@keyframes exportStudioEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes exportStepHalo {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.48);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.48);
+    opacity: 0;
+  }
+}
+
+@keyframes exportBracketPulse {
+  0%, 100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@keyframes exportMilestoneIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.export-scan-beam {
+  animation: exportScanSweep 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.export-beam-slide {
+  animation: exportBeamSlide 1.5s ease-in-out infinite;
+}
+
+.export-lock-nudge {
+  animation: exportLockNudge 0.36s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.export-studio-enter {
+  animation: exportStudioEnter 0.26s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.export-step-halo {
+  animation: exportStepHalo 1.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.export-bracket-pulse {
+  animation: exportBracketPulse 2s ease-in-out infinite;
+}
+
+.export-milestone-in {
+  animation: exportMilestoneIn 0.22s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .export-scan-beam,
+  .export-beam-slide,
+  .export-lock-nudge,
+  .export-studio-enter,
+  .export-step-halo,
+  .export-bracket-pulse,
+  .export-milestone-in {
+    animation: none;
+  }
+}
+

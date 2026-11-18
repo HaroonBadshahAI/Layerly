@@ -122,3 +122,16 @@ export function buildMergedLayerRecord(params: {
     motion: { ...topLayer.motion },
   };
 }
+
+/**
+ * Filters layers by a case-insensitive trimmed substring match on layer name.
+ */
+export function filterLayersByName<T extends { name: string }>(
+  layers: readonly T[],
+  query: string
+): T[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return [...layers];
+  return layers.filter((layer) => layer.name.toLowerCase().includes(normalized));
+}
+

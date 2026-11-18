@@ -20,7 +20,13 @@ export function computeLayerRenderKey(
   sourceKey: string,
   layer: Pick<
     PersistedLayer,
-    'bbox' | 'cleanup' | 'isParentBase' | 'selectionMask' | 'erasedMask' | 'restoredMask'
+    | 'bbox'
+    | 'cleanup'
+    | 'isParentBase'
+    | 'selectionMask'
+    | 'erasedMask'
+    | 'restoredMask'
+    | 'inpaintMask'
   >
 ): string {
   const c = layer.cleanup;
@@ -40,11 +46,14 @@ export function computeLayerRenderKey(
     c.defringe ? 1 : 0,
     c.useLocalCropBg ? 1 : 0,
     c.preserveMultiColorObject ? 1 : 0,
+    c.openCvGrabCut ? 1 : 0,
+    c.openCvAdaptiveMatte ? 1 : 0,
     c.seedPoint ? `${c.seedPoint.x},${c.seedPoint.y}` : '-',
     c.bgColor ? c.bgColor.join(',') : '-',
     hashMaskRegion(layer.selectionMask),
     hashMaskRegion(layer.erasedMask),
     hashMaskRegion(layer.restoredMask),
+    hashMaskRegion(layer.inpaintMask),
   ].join('|');
 }
 
@@ -80,6 +89,7 @@ export class LayerPreviewCache {
       selectionMask: layer.selectionMask,
       erasedMask: layer.erasedMask,
       restoredMask: layer.restoredMask,
+      inpaintMask: layer.inpaintMask,
     });
 
     if (!dataUrl) return '';

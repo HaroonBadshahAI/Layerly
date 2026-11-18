@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Save,
   ScanSearch,
+  Search,
   Shapes,
   Sparkles,
   SquareX,
@@ -21,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ExtractedLayer, ScanFilterMode, SourceImageAsset } from '../types/layers';
+import { filterLayersByName } from '../utils/layerOps';
 import type { SavedProjectSummary } from '../utils/projectStorage';
 
 interface LeftToolRailProps {
@@ -98,6 +100,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [projectNameDraft, setProjectNameDraft] = useState('');
   const [isSavingProject, setIsSavingProject] = useState(false);
+  const [layerSearchQuery, setLayerSearchQuery] = useState('');
 
   useEffect(() => {
     if (projectsOpen && !projectNameDraft && sourceAsset?.name) {
@@ -106,6 +109,8 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   }, [projectsOpen, projectNameDraft, sourceAsset?.name]);
 
   const sortedTopDown = [...layers].sort((a, b) => b.zIndex - a.zIndex);
+  const trimmedSearchQuery = layerSearchQuery.trim();
+  const filteredTopDown = filterLayersByName(sortedTopDown, layerSearchQuery);
   const parentIds = new Set(
     layers.map((l) => l.parentLayerId).filter((id): id is string => Boolean(id))
   );
@@ -374,7 +379,9 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
         <div className="px-4 py-2.5 border-b border-zinc-200/80 dark:border-white/[0.05] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs">
             <h2 className="font-medium text-zinc-800 dark:text-zinc-300">Separated Layers</h2>
-            <span className="font-mono text-zinc-500">{layers.length}</span>
+            <span className="font-mono text-zinc-500">
+              {trimmedSearchQuery ? `${filteredTopDown.length}/${layers.length}` : layers.length}
+            </span>
           </div>
           {layers.length > 0 && (
             <button
@@ -385,6 +392,39 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
               Clear
             </button>
           )}
+        </div>
+
+        <div className="px-3 py-2 border-b border-zinc-200/80 dark:border-white/[0.05]">
+          <div className="relative flex items-center">
+            <Search
+              className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500 absolute left-2.5 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              aria-label="Filter layers by name"
+              placeholder="Search layers by name..."
+              value={layerSearchQuery}
+              onChange={(e) => setLayerSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && layerSearchQuery) {
+                  e.stopPropagation();
+                  setLayerSearchQuery('');
+                }
+              }}
+              className="w-full pl-8 pr-7 py-1.5 rounded-md bg-zinc-50 dark:bg-[#151820] border border-zinc-200 dark:border-white/[0.08] text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:border-orange-500 focus:outline-none [&::-webkit-search-cancel-button]:appearance-none"
+            />
+            {layerSearchQuery && (
+              <button
+                type="button"
+                onClick={() => setLayerSearchQuery('')}
+                aria-label="Clear layer search"
+                className="absolute right-1.5 p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 rounded cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {selectedLayerIds.length >= 2 && (
@@ -422,9 +462,23 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
               No layers yet. Click any element with Smart Select, paint with Smart Brush, or run Quick Shape Scan.
             </p>
           </div>
+        ) : filteredTopDown.length === 0 ? (
+          <div className="p-6 text-center text-xs text-zinc-500 space-y-2">
+            <Search className="w-5 h-5 mx-auto text-zinc-400 dark:text-zinc-600" />
+            <p className="leading-relaxed">
+              No layers match &ldquo;{trimmedSearchQuery}&rdquo;.
+            </p>
+            <button
+              type="button"
+              onClick={() => setLayerSearchQuery('')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-100 dark:bg-[#151820] hover:bg-zinc-200 dark:hover:bg-[#1C202B] text-zinc-700 dark:text-zinc-200 font-medium text-[11px] transition-colors cursor-pointer"
+            >
+              Clear search
+            </button>
+          </div>
         ) : (
           <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
-            {sortedTopDown.map((layer) => {
+            {filteredTopDown.map((layer) => {
               const isPrimary = layer.id === selectedLayerId;
               const isMultiSelected = multiSelectedSet.has(layer.id);
               const isParent = Boolean(layer.isParentBase) || parentIds.has(layer.id);

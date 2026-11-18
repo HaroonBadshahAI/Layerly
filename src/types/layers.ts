@@ -76,6 +76,10 @@ export interface CleanupOptions {
   useLocalCropBg?: boolean;
   /** Preserve all multi-color object regions instead of isolating a single seed color */
   preserveMultiColorObject?: boolean;
+  /** Apply OpenCV GrabCut GMM + MRF foreground extraction to strip multi-tone/gradient backdrops */
+  openCvGrabCut?: boolean;
+  /** Apply OpenCV Joint Bilateral / Guided edge-preserving alpha filter */
+  openCvAdaptiveMatte?: boolean;
 }
 
 export interface MotionConfig {
@@ -114,6 +118,8 @@ export interface ExtractedLayer {
   erasedMask?: LayerMaskRegion;
   /** Pixels restored to this parent layer at exact original source coordinates */
   restoredMask?: LayerMaskRegion;
+  /** Foreground silhouette mask healed via OpenCV Telea Fast-Marching Inpainting */
+  inpaintMask?: LayerMaskRegion;
   cleanup: CleanupOptions;
   motion: MotionConfig;
   /** Transparent PNG data URL or cached ObjectURL */

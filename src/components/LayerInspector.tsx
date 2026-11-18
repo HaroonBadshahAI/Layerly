@@ -42,6 +42,7 @@ interface LayerInspectorProps {
   onAiRefineLayer: (id: string) => void;
   onStopAi: () => void;
   onDownloadLayerPng: (layer: ExtractedLayer) => void;
+  onInpaintBackdrop?: (id: string) => void;
   isRefining: boolean;
   refinementNote: string | null;
 }
@@ -90,6 +91,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
   onAiRefineLayer,
   onStopAi,
   onDownloadLayerPng,
+  onInpaintBackdrop,
   isRefining,
   refinementNote,
 }) => {
@@ -471,7 +473,45 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
                 className="accent-orange-500 rounded cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </label>
+            <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+              <span>OpenCV GrabCut Matte</span>
+              <input
+                type="checkbox"
+                disabled={layer.locked}
+                checked={Boolean(layer.cleanup.openCvGrabCut)}
+                onChange={(e) =>
+                  onUpdateCleanup(layer.id, { openCvGrabCut: e.target.checked })
+                }
+                className="accent-orange-500 rounded cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+              <span>OpenCV Guided Alpha Filter</span>
+              <input
+                type="checkbox"
+                disabled={layer.locked}
+                checked={Boolean(layer.cleanup.openCvAdaptiveMatte)}
+                onChange={(e) =>
+                  onUpdateCleanup(layer.id, { openCvAdaptiveMatte: e.target.checked })
+                }
+                className="accent-orange-500 rounded cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              />
+            </label>
           </div>
+
+          {onInpaintBackdrop && !layer.isParentBase && !layer.inpaintMask && (
+            <div className="pt-2 border-t border-zinc-200/80 dark:border-white/[0.05]">
+              <button
+                type="button"
+                disabled={layer.locked}
+                onClick={() => onInpaintBackdrop(layer.id)}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-zinc-100 hover:bg-zinc-200/80 dark:bg-[#151820] dark:hover:bg-[#1D212C] border border-zinc-200 dark:border-white/[0.06] text-zinc-900 dark:text-zinc-100 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Wand2 className="w-3.5 h-3.5 text-orange-500 dark:text-orange-400 shrink-0" />
+                <span>Heal Backdrop Behind Layer</span>
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <div className="p-4 space-y-3.5">

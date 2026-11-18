@@ -761,3 +761,65 @@ test('smartSelectAtPoint separates full seated person from adjacent bottom-edge 
     `laptop must NOT swallow person on the left (got x=${laptopSel.bbox.x})`
   );
 });
+
+test('smartSelectAtPoint and scanConnectedComponents keep corner-overlapping contrasting badge separate from banner and generate erasedMask', () => {
+  const w = 240;
+  const h = 140;
+  const buf = createBuffer(w, h, [249, 245, 244, 255]);
+
+  // Yellow banner (like "Stitch") with dark interior letters
+  drawRect(buf, w, 40, 42, 118, 42, [250, 208, 12, 255]);
+  drawRect(buf, w, 58, 54, 72, 16, [28, 30, 34, 255]);
+
+  // Red badge (like "FREE") pinned to the top-right corner of the yellow banner with white text
+  drawRect(buf, w, 150, 34, 46, 26, [228, 25, 22, 255]);
+  drawRect(buf, w, 160, 42, 26, 10, [255, 255, 255, 255]);
+
+  // Clicking on the yellow banner must NOT swallow the red badge
+  const bannerSel = smartSelectAtPoint(buf, w, h, 70, 50, 36);
+  assert.ok(bannerSel !== null);
+  assert.ok(
+    bannerSel.bbox.width <= 132,
+    `yellow banner must not merge with red badge (got width=${bannerSel.bbox.width})`
+  );
+  // And bannerSel must carry an erasedMask masking out the red badge corner that pokes into bannerSel.bbox
+  assert.ok(bannerSel.erasedMask !== undefined, 'expected bannerSel.erasedMask for overlapping red badge corner');
+
+  // Clicking on the red badge body must select ONLY the red badge
+  const badgeSel = smartSelectAtPoint(buf, w, h, 155, 38, 36);
+  assert.ok(badgeSel !== null);
+  assert.ok(
+    badgeSel.bbox.width <= 60 && badgeSel.bbox.height <= 38,
+    `red badge must be isolated cleanly (got ${badgeSel.bbox.width}x${badgeSel.bbox.height})`
+  );
+  assert.ok(badgeSel.erasedMask !== undefined, 'expected badgeSel.erasedMask for overlapping yellow banner corner');
+});
+
+test('smartSelectAtPoint keeps laptop separate from gradient corner wave and thin bottom-edge table strip', () => {
+  const w = 240;
+  const h = 140;
+  const buf = createBuffer(w, h, [249, 245, 244, 255]);
+
+  // Laptop in lower-center
+  drawRect(buf, w, 90, 72, 92, 56, [34, 36, 40, 255]);
+  drawRect(buf, w, 100, 80, 72, 38, [215, 218, 224, 255]);
+
+  // Thin bottom-edge table strip under laptop (height 8px <= 10% of h, aspect > 8)
+  drawRect(buf, w, 104, 132, 68, 8, [58, 34, 24, 255]);
+
+  // Multi-band orange decorative corner wave touching right & bottom canvas borders and grazing laptop right edge
+  drawRect(buf, w, 180, 84, 60, 56, [248, 118, 28, 255]);
+  drawRect(buf, w, 196, 96, 44, 44, [230, 88, 16, 255]);
+
+  const laptopSel = smartSelectAtPoint(buf, w, h, 95, 90, 36);
+  assert.ok(laptopSel !== null);
+  assert.ok(
+    laptopSel.bbox.x + laptopSel.bbox.width <= 192,
+    `laptop must not merge with right-corner gradient wave (got maxX=${laptopSel.bbox.x + laptopSel.bbox.width})`
+  );
+  assert.ok(
+    laptopSel.bbox.y + laptopSel.bbox.height <= 136,
+    `laptop must not merge with bottom-edge table strip (got maxY=${laptopSel.bbox.y + laptopSel.bbox.height})`
+  );
+});
+

@@ -11,6 +11,7 @@ import type {
 } from '../types/layers';
 import {
   applyTransparentCleanup,
+  buildExternalIntruderMaskForBox,
   buildRagObjectMaskAtPoints,
   classifyGeometry,
   colorDistanceSq,
@@ -27,7 +28,9 @@ import {
   applyLayerMasksToRgba,
   computeBrushEdgeMap,
   createMaskRegionFromSubMask,
+  decodeMaskRegionIntoBox,
 } from './layerMasks';
+import { inpaintTeleaRegion } from './openCvEngine';
 
 export interface LoadedSourceCanvas {
   canvas: HTMLCanvasElement;
@@ -130,7 +133,7 @@ export function normalizedBoxToPixelBox(
 
 export type LayerMaskSet = Pick<
   ExtractedLayer,
-  'isParentBase' | 'selectionMask' | 'erasedMask' | 'restoredMask'
+  'isParentBase' | 'selectionMask' | 'erasedMask' | 'restoredMask' | 'inpaintMask'
 >;
 
 export function renderLayerRgbaBuffer(
@@ -152,11 +155,51 @@ export function renderLayerRgbaBuffer(
     return { rgba: new Uint8ClampedArray(w * h * 4), width: w, height: h, dataUrl: '' };
   }
 
-  const rawCrop = source.ctx.getImageData(x, y, w, h);
-  const cleanedPixels = applyTransparentCleanup(rawCrop.data, w, h, {
-    ...cleanup,
-    bgColor: cleanup.bgColor ?? source.bgColor,
-  });
+  let rawCropData: Uint8ClampedArray;
+  if (masks?.inpaintMask) {
+    const margin = 12;
+    const px0 = Math.max(0, x - margin);
+    const py0 = Math.max(0, y - margin);
+    const px1 = Math.min(source.width, x + w + margin);
+    const py1 = Math.min(source.height, y + h + margin);
+    const pw = Math.max(1, px1 - px0);
+    const ph = Math.max(1, py1 - py0);
+    const patch = source.ctx.getImageData(px0, py0, pw, ph);
+    const holeSub = decodeMaskRegionIntoBox(masks.inpaintMask, {
+      x: px0,
+      y: py0,
+      width: pw,
+      height: ph,
+    });
+    const healedPatch = holeSub
+      ? inpaintTeleaRegion(patch.data, pw, ph, holeSub, 6)
+      : patch.data;
+
+    rawCropData = new Uint8ClampedArray(w * h * 4);
+    const offX = x - px0;
+    const offY = y - py0;
+    for (let ly = 0; ly < h; ly++) {
+      const py = Math.min(ph - 1, Math.max(0, offY + ly));
+      for (let lx = 0; lx < w; lx++) {
+        const px = Math.min(pw - 1, Math.max(0, offX + lx));
+        const sIdx = (py * pw + px) * 4;
+        const dIdx = (ly * w + lx) * 4;
+        rawCropData[dIdx] = healedPatch[sIdx];
+        rawCropData[dIdx + 1] = healedPatch[sIdx + 1];
+        rawCropData[dIdx + 2] = healedPatch[sIdx + 2];
+        rawCropData[dIdx + 3] = 255;
+      }
+    }
+  } else {
+    rawCropData = source.ctx.getImageData(x, y, w, h).data;
+  }
+
+  const cleanedPixels = masks?.inpaintMask
+    ? new Uint8ClampedArray(rawCropData)
+    : applyTransparentCleanup(rawCropData, w, h, {
+        ...cleanup,
+        bgColor: cleanup.bgColor ?? source.bgColor,
+      });
 
   const hasMaskAdjustments =
     Boolean(
@@ -170,7 +213,7 @@ export function renderLayerRgbaBuffer(
   const finalPixels = hasMaskAdjustments
     ? applyLayerMasksToRgba({
         cleanedCropRgba: cleanedPixels,
-        sourceCropRgba: rawCrop.data,
+        sourceCropRgba: rawCropData,
         bbox: { x, y, width: w, height: h },
         isParentBase: masks?.isParentBase,
         selectionMask: masks?.selectionMask,
@@ -231,6 +274,108 @@ export function computeLayerOpaqueMaskRegion(
 }
 
 /**
+ * Uses OpenCV Telea Fast-Marching Inpainting (`inpaintTeleaRegion`) to heal the
+ * background behind `layer.bbox` by removing the layer's opaque silhouette and
+ * reconstructing background pixels from the surrounding margin.
+ */
+export function renderOpenCvInpaintedBackdrop(
+  source: LoadedSourceCanvas,
+  layer: ExtractedLayer
+): { bbox: PixelBox; dataUrl: string } | null {
+  const { rgba: layerRgba, width: lw, height: lh } = renderLayerRgbaBuffer(
+    source,
+    layer.bbox,
+    layer.cleanup,
+    {
+      isParentBase: layer.isParentBase,
+      selectionMask: layer.selectionMask,
+      erasedMask: layer.erasedMask,
+      restoredMask: layer.restoredMask,
+    }
+  );
+
+  // Add context margin around the layer bbox so Telea Fast Marching has clean exterior background samples
+  const margin = 12;
+  const px0 = Math.max(0, Math.round(layer.bbox.x) - margin);
+  const py0 = Math.max(0, Math.round(layer.bbox.y) - margin);
+  const px1 = Math.min(source.width, Math.round(layer.bbox.x + layer.bbox.width) + margin);
+  const py1 = Math.min(source.height, Math.round(layer.bbox.y + layer.bbox.height) + margin);
+  const pw = Math.max(1, px1 - px0);
+  const ph = Math.max(1, py1 - py0);
+
+  const patchData = source.ctx.getImageData(px0, py0, pw, ph);
+  const holeMask = new Uint8Array(pw * ph);
+  const offsetX = Math.round(layer.bbox.x) - px0;
+  const offsetY = Math.round(layer.bbox.y) - py0;
+
+  let holeCount = 0;
+  for (let ly = 0; ly < lh; ly++) {
+    const py = offsetY + ly;
+    if (py < 0 || py >= ph) continue;
+    for (let lx = 0; lx < lw; lx++) {
+      const px = offsetX + lx;
+      if (px < 0 || px >= pw) continue;
+      if (layerRgba[(ly * lw + lx) * 4 + 3] > 16) {
+        holeMask[py * pw + px] = 1;
+        holeCount++;
+      }
+    }
+  }
+
+  if (holeCount === 0) return null;
+
+  const healedRgba = inpaintTeleaRegion(patchData.data, pw, ph, holeMask, 6);
+
+  // Crop back to the exact layer.bbox (or slight 2px pad) so it sits seamlessly behind the layer
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = lw;
+  outCanvas.height = lh;
+  const outCtx = outCanvas.getContext('2d');
+  if (!outCtx) return null;
+
+  const croppedHealed = new Uint8ClampedArray(lw * lh * 4);
+  for (let ly = 0; ly < lh; ly++) {
+    const py = Math.min(ph - 1, Math.max(0, offsetY + ly));
+    for (let lx = 0; lx < lw; lx++) {
+      const px = Math.min(pw - 1, Math.max(0, offsetX + lx));
+      const srcIdx = (py * pw + px) * 4;
+      const dstIdx = (ly * lw + lx) * 4;
+      croppedHealed[dstIdx] = healedRgba[srcIdx];
+      croppedHealed[dstIdx + 1] = healedRgba[srcIdx + 1];
+      croppedHealed[dstIdx + 2] = healedRgba[srcIdx + 2];
+      croppedHealed[dstIdx + 3] = 255;
+    }
+  }
+
+  outCtx.putImageData(new ImageData(croppedHealed, lw, lh), 0, 0);
+  return {
+    bbox: {
+      x: Math.round(layer.bbox.x),
+      y: Math.round(layer.bbox.y),
+      width: lw,
+      height: lh,
+    },
+    dataUrl: outCanvas.toDataURL('image/png'),
+  };
+}
+
+export function computeBoxExternalIntruderMask(
+  source: LoadedSourceCanvas,
+  bbox: PixelBox,
+  seedPoint?: { x: number; y: number }
+): LayerMaskRegion | undefined {
+  const rag = getSourceRagSegmentation(source);
+  return buildExternalIntruderMaskForBox(
+    rag,
+    source.imageData.data,
+    source.width,
+    source.height,
+    bbox,
+    seedPoint
+  );
+}
+
+/**
  * Analyzes a user-drawn Box Crop region to pick smart edge-cleanup defaults and detect the cropped shape.
  */
 export function analyzeManualCropBox(
@@ -240,6 +385,7 @@ export function analyzeManualCropBox(
   category: ExtractedLayer['category'];
   shape: ExtractedLayer['shape'];
   cleanup: Partial<CleanupOptions>;
+  erasedMask?: LayerMaskRegion;
 } {
   const x = Math.max(0, Math.min(source.width - 1, Math.round(bbox.x)));
   const y = Math.max(0, Math.min(source.height - 1, Math.round(bbox.y)));
@@ -374,11 +520,13 @@ export function analyzeManualCropBox(
     if (cleaned[i * 4 + 3] >= 24) mask[i] = 1;
   }
   const geo = classifyGeometry(mask, w, h);
+  const erasedMask = computeBoxExternalIntruderMask(source, bbox, cleanup.seedPoint);
 
   return {
     category: geo.category,
     shape: geo.shape,
     cleanup,
+    erasedMask,
   };
 }
 
@@ -484,41 +632,51 @@ export async function exportRemotionZipBundle(
     step: 'preparing',
     pct: 5,
     title: 'Collecting Layer PNGs',
-    detail: `Preparing ${activeLayers.length} transparent PNG assets...`,
+    detail: `Packaging ${activeLayers.length} transparent PNG assets...`,
     frameCurrent: 0,
     frameTotal: activeLayers.length,
+    renderedCurrent: 0,
+    encodedCurrent: 0,
+    previewDataUrl: activeLayers[0]?.previewDataUrl,
+    milestone: `Preparing ${activeLayers.length} transparent layer assets`,
   });
 
   const zip = new JSZip();
   const layersFolder = zip.folder('public/layers');
 
-  for (let idx = 0; idx < activeLayers.length; idx++) {
-    const layer = activeLayers[idx];
-    if (!layer.previewDataUrl || !layersFolder) continue;
-    const filename = sanitizeLayerFilename(layer.name, idx);
-    if (layer.previewDataUrl.startsWith('data:')) {
-      const base64 = layer.previewDataUrl.split(',')[1];
-      if (base64) {
-        layersFolder.file(filename, base64, { base64: true });
+  let collectedCount = 0;
+  await Promise.all(
+    activeLayers.map(async (layer, idx) => {
+      if (!layer.previewDataUrl || !layersFolder) return;
+      const filename = sanitizeLayerFilename(layer.name, idx);
+      if (layer.previewDataUrl.startsWith('data:')) {
+        const base64 = layer.previewDataUrl.split(',')[1];
+        if (base64) {
+          layersFolder.file(filename, base64, { base64: true });
+        }
+      } else {
+        const response = await fetch(layer.previewDataUrl);
+        if (!response.ok) {
+          throw new Error(`Failed reading layer asset "${layer.name}" for ZIP archive.`);
+        }
+        const buf = await response.arrayBuffer();
+        layersFolder.file(filename, buf);
       }
-    } else {
-      const response = await fetch(layer.previewDataUrl);
-      if (!response.ok) {
-        throw new Error(`Failed reading layer asset "${layer.name}" for ZIP archive.`);
-      }
-      const buf = await response.arrayBuffer();
-      layersFolder.file(filename, buf);
-    }
 
-    emit({
-      step: 'preparing',
-      pct: 5 + Math.round(((idx + 1) / activeLayers.length) * 20),
-      title: 'Collecting Layer PNGs',
-      detail: `Added asset ${idx + 1} / ${activeLayers.length} (${filename})`,
-      frameCurrent: idx + 1,
-      frameTotal: activeLayers.length,
-    });
-  }
+      collectedCount += 1;
+      emit({
+        step: 'preparing',
+        pct: 5 + Math.round((collectedCount / activeLayers.length) * 20),
+        title: 'Collecting Layer PNGs',
+        detail: `Added asset ${collectedCount} / ${activeLayers.length} (${filename})`,
+        frameCurrent: collectedCount,
+        frameTotal: activeLayers.length,
+        renderedCurrent: collectedCount,
+        encodedCurrent: 0,
+        previewDataUrl: layer.previewDataUrl,
+      });
+    })
+  );
 
   emit({
     step: 'metadata',
@@ -527,6 +685,9 @@ export async function exportRemotionZipBundle(
     detail: 'Generating src/LayerMotionScene.tsx and layers-manifest.json...',
     frameCurrent: activeLayers.length,
     frameTotal: activeLayers.length,
+    renderedCurrent: activeLayers.length,
+    encodedCurrent: 0,
+    milestone: 'Generated src/LayerMotionScene.tsx & layers-manifest.json',
   });
 
   const tsxCode = generateRemotionCode(layers, config);
@@ -558,7 +719,7 @@ export async function exportRemotionZipBundle(
     {
       type: 'blob',
       compression: 'DEFLATE',
-      compressionOptions: { level: 6 },
+      compressionOptions: { level: 3 },
     },
     (meta) => {
       const nextPct = 30 + Math.round((meta.percent / 100) * 65);
@@ -571,6 +732,8 @@ export async function exportRemotionZipBundle(
           detail: `Deflating archive (${Math.round(meta.percent)}%)${meta.currentFile ? ` · ${meta.currentFile}` : ''}`,
           frameCurrent: activeLayers.length,
           frameTotal: activeLayers.length,
+          renderedCurrent: activeLayers.length,
+          encodedCurrent: Math.round((meta.percent / 100) * activeLayers.length),
         });
       }
     }
@@ -585,6 +748,9 @@ export async function exportRemotionZipBundle(
     detail: `Saving ${safeZipName} (${Math.round(blob.size / 1024)} KB)...`,
     frameCurrent: activeLayers.length,
     frameTotal: activeLayers.length,
+    renderedCurrent: activeLayers.length,
+    encodedCurrent: activeLayers.length,
+    milestone: `Archive compressed (${Math.round(blob.size / 1024)} KB)`,
   });
 
   const blobUrl = URL.createObjectURL(blob);
@@ -598,6 +764,10 @@ export async function exportRemotionZipBundle(
     detail: `Downloaded ${safeZipName} (${Math.round(blob.size / 1024)} KB)`,
     frameCurrent: activeLayers.length,
     frameTotal: activeLayers.length,
+    renderedCurrent: activeLayers.length,
+    encodedCurrent: activeLayers.length,
+    outputBytes: blob.size,
+    milestone: `Saved ${safeZipName}`,
   });
 }
 

@@ -1,9 +1,19 @@
 import type { CompositionConfig, ExtractedLayer } from '../types/layers';
 import { computeLayerFrameTransform } from './motionMath';
 import {
-  computePipelinePercent,
+  buildFrameTransformSignature,
+  computeCompositionSegments,
+  computeExportEtaAndRate,
+  computeGifFramePlan,
+  computeStreamingPipelinePercent,
+  dataUrlToUint8Array,
+  formatElapsedTime,
   formatExportLogEntry,
+  packBinaryFrameBatch,
   readJsHeapMemoryMb,
+  shouldPauseForServerBackpressure,
+  type BinaryFrameItem,
+  type ExportPauseController,
   type ExportStageDetail,
 } from './videoExportHelpers';
 
@@ -41,6 +51,7 @@ export interface Mp4ExportOptions {
   onProgress?: (pct: number, phase: string) => void;
   onDetail?: (detail: ExportStageDetail) => void;
   signal?: AbortSignal;
+  pauseController?: ExportPauseController;
 }
 
 export interface VideoExportOptions extends Mp4ExportOptions {
@@ -48,9 +59,12 @@ export interface VideoExportOptions extends Mp4ExportOptions {
 }
 
 /**
- * Renders every animation frame of the Remotion layer composition onto an HTML5 canvas
- * using identical spring/interpolate transform math, streams frames in small proxy-safe chunks
- * as they are generated (constant memory usage), and tracks live ffmpeg encoding + metadata phases.
+ * High-speed streaming video renderer:
+ * - Pre-scales layer sprites once onto CPU-fast canvases (`willReadFrequently: true`)
+ * - Processes composition in bounded sequential segments to keep memory flat on long timelines
+ * - Supports cooperative pause/resume checkpoints between frames/segments and polling
+ * - Skips identical settled frames via quantized transform signatures (`0ms` reuse)
+ * - Streams compact binary batches concurrently into live FFmpeg `image2pipe`
  */
 export async function exportCompositionVideo({
   layers,
@@ -60,6 +74,7 @@ export async function exportCompositionVideo({
   onProgress,
   onDetail,
   signal,
+  pauseController,
 }: VideoExportOptions): Promise<void> {
   const startedAt = performance.now();
   const formatLabel = format.toUpperCase();
@@ -71,32 +86,73 @@ export async function exportCompositionVideo({
     throw new Error(`No visible layers available to render ${formatLabel} video.`);
   }
 
-  const emit = (partial: Omit<ExportStageDetail, 'kind' | 'formatLabel' | 'memoryMb' | 'elapsedMs'>) => {
+  const timelineFrames = Math.max(1, config.durationInFrames);
+  const gifPlan =
+    format === 'gif'
+      ? computeGifFramePlan(timelineFrames, config.fps, 15)
+      : null;
+  const exportFps = gifPlan ? gifPlan.gifFps : Math.max(10, Math.min(60, config.fps));
+  const frameSchedule = gifPlan
+    ? gifPlan.sourceFrameIndices
+    : Array.from({ length: timelineFrames }, (_, i) => i);
+  const totalExportFrames = frameSchedule.length;
+  const segments = computeCompositionSegments(totalExportFrames);
+  const totalSegments = Math.max(1, segments.length);
+
+  let highestPct = 2;
+  let lastPreviewDataUrl: string | undefined;
+
+  const getActiveElapsedMs = () =>
+    Math.max(
+      0,
+      Math.round(performance.now() - startedAt - (pauseController?.getTotalPausedMs() ?? 0))
+    );
+
+  const emit = (
+    partial: Omit<
+      ExportStageDetail,
+      'kind' | 'formatLabel' | 'memoryMb' | 'elapsedMs' | 'previewDataUrl'
+    > & { previewDataUrl?: string }
+  ) => {
     const memoryMb = readJsHeapMemoryMb();
-    const elapsedMs = Math.round(performance.now() - startedAt);
+    const elapsedMs = getActiveElapsedMs();
+    highestPct = Math.max(highestPct, partial.pct);
+    if (partial.previewDataUrl) {
+      lastPreviewDataUrl = partial.previewDataUrl;
+    }
     const full: ExportStageDetail = {
       kind: 'video',
       formatLabel,
+      exportFps,
+      paused: Boolean(pauseController?.isPaused()),
       memoryMb,
       elapsedMs,
       ...partial,
+      pct: partial.step === 'done' ? 100 : highestPct,
+      previewDataUrl: partial.previewDataUrl ?? lastPreviewDataUrl,
     };
     onProgress?.(full.pct, full.detail);
     onDetail?.(full);
   };
 
-  const totalFrames = Math.max(1, config.durationInFrames);
-
   emit({
     step: 'preparing',
-    pct: computePipelinePercent('preparing', 0, 1),
-    title: 'Preparing Layer Assets',
-    detail: `Loading ${activeLayers.length} transparent layer assets...`,
+    pct: 2,
+    title: 'Preparing Layer Sprites',
+    detail: `Pre-scaling ${activeLayers.length} transparent layers across ${totalSegments} segments...`,
     frameCurrent: 0,
-    frameTotal: totalFrames,
+    frameTotal: totalExportFrames,
+    renderedCurrent: 0,
+    encodedCurrent: 0,
+    dedupedFrames: 0,
+    segmentCurrent: 1,
+    segmentTotal: totalSegments,
+    segmentFrameCurrent: 0,
+    segmentFrameTotal: segments[0]?.frameCount ?? totalExportFrames,
+    milestone: `Preparing ${activeLayers.length} layers (${totalSegments} sequential segments)`,
   });
 
-  const maxDim = format === 'gif' ? 800 : format === 'webm' ? 960 : 1280;
+  const maxDim = format === 'gif' ? 600 : format === 'webm' ? 768 : 1280;
   const scale = Math.min(1, maxDim / Math.max(config.width, config.height));
   const outWidth = Math.max(2, Math.round(config.width * scale) & ~1);
   const outHeight = Math.max(2, Math.round(config.height * scale) & ~1);
@@ -131,8 +187,10 @@ export async function exportCompositionVideo({
   console.info(
     formatExportLogEntry('Start', {
       format: formatLabel,
-      totalFrames,
-      fps: config.fps,
+      totalFrames: totalExportFrames,
+      timelineFrames,
+      segments: totalSegments,
+      fps: exportFps,
       dimensions: `${outWidth}x${outHeight}`,
       layers: loadedImages.length,
       jsHeapMb: readJsHeapMemoryMb(),
@@ -147,6 +205,13 @@ export async function exportCompositionVideo({
     throw new Error(`Could not create 2D context for ${formatLabel} rendering.`);
   }
 
+  // Lightweight live preview canvas for transparent PNG pipelines so UI preview updates fast
+  const previewCanvas = document.createElement('canvas');
+  const previewScale = Math.min(1, 480 / Math.max(outWidth, outHeight));
+  previewCanvas.width = Math.max(2, Math.round(outWidth * previewScale));
+  previewCanvas.height = Math.max(2, Math.round(outHeight * previewScale));
+  const previewCtx = previewCanvas.getContext('2d', { willReadFrequently: true });
+
   const preserveAlpha =
     (format === 'webm' || format === 'gif') && config.backgroundType === 'transparent';
   const bgFill =
@@ -156,7 +221,7 @@ export async function exportCompositionVideo({
       ? config.customBgColor
       : '#0D1017';
 
-  const encodePng = format === 'webm' || format === 'gif';
+  const encodePng = format === 'gif' || (format === 'webm' && preserveAlpha);
   const safeBase =
     projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') ||
     'layer-motion-animation';
@@ -164,11 +229,19 @@ export async function exportCompositionVideo({
 
   emit({
     step: 'preparing',
-    pct: computePipelinePercent('preparing', 1, 1),
-    title: 'Initializing Export Job',
-    detail: `Creating ${formatLabel} session (${outWidth}×${outHeight}, ${totalFrames} frames)...`,
+    pct: 4,
+    title: 'Starting Live Encoder Pipeline',
+    detail: `Initializing live ${formatLabel} FFmpeg stream (${outWidth}×${outHeight} @ ${exportFps}fps)...`,
     frameCurrent: 0,
-    frameTotal: totalFrames,
+    frameTotal: totalExportFrames,
+    renderedCurrent: 0,
+    encodedCurrent: 0,
+    dedupedFrames: 0,
+    segmentCurrent: 1,
+    segmentTotal: totalSegments,
+    segmentFrameCurrent: 0,
+    segmentFrameTotal: segments[0]?.frameCount ?? totalExportFrames,
+    milestone: `Opened live ${formatLabel} stream (${outWidth}×${outHeight} @ ${exportFps} fps)`,
   });
 
   const startRes = await fetch('/api/export/video/start', {
@@ -176,11 +249,12 @@ export async function exportCompositionVideo({
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       format,
-      fps: config.fps,
-      totalFrames,
+      fps: exportFps,
+      totalFrames: totalExportFrames,
       transparent: preserveAlpha,
       ext: encodePng ? 'png' : 'jpg',
       filename,
+      streaming: true,
     }),
     signal,
   });
@@ -189,11 +263,15 @@ export async function exportCompositionVideo({
     throw new Error(await readErrorMessage(startRes, `Failed to start ${formatLabel} export.`));
   }
 
-  const { jobId } = (await startRes.json()) as { jobId: string };
+  const { jobId, streamingPipe } = (await startRes.json()) as {
+    jobId: string;
+    streamingPipe?: boolean;
+  };
   console.info(
     formatExportLogEntry('JobInitialized', {
       jobId,
       format: formatLabel,
+      streamingPipe: Boolean(streamingPipe),
       jsHeapMb: readJsHeapMemoryMb(),
     })
   );
@@ -206,156 +284,504 @@ export async function exportCompositionVideo({
   const onAbort = () => cleanupRemoteJob();
   signal?.addEventListener('abort', onAbort, { once: true });
 
-  // Stream rendered chunks incrementally so we never hoard 120-360 base64 strings in JS heap.
-  const maxBatchFrames = encodePng ? 4 : 10;
-  const maxBatchBytes = 1_600_000;
-  const estTotalBatches = Math.max(1, Math.ceil(totalFrames / maxBatchFrames));
-  let pendingBatch: string[] = [];
-  let pendingBatchBytes = 0;
-  let pendingBatchStartIndex = 0;
-  let batchCountSent = 0;
+  // Concurrent binary batch queue (up to 3 uploads in flight so rendering overlaps with HTTP + FFmpeg)
+  const maxBatchFrames = encodePng ? 8 : 16;
+  const maxBatchBytes = 900_000;
+  const maxInFlightUploads = 3;
+  const estTotalBatches = Math.max(1, Math.ceil(totalExportFrames / maxBatchFrames));
 
-  const flushBatch = async (frameIndexCompleted: number) => {
-    if (pendingBatch.length === 0) return;
+  let pendingBatch: BinaryFrameItem[] = [];
+  let pendingBatchBytes = 0;
+  let batchCountQueued = 0;
+  let serverEncodedFrame = 0;
+  let serverQueuedPipeFrames = 0;
+  let dedupedFrames = 0;
+  const inFlightUploads = new Set<Promise<void>>();
+
+  const sendBinaryBatch = async (
+    batchItems: BinaryFrameItem[],
+    batchNum: number,
+    byteTotal: number
+  ) => {
     if (signal?.aborted) {
       throw new Error(`${formatLabel} export cancelled.`);
     }
-
-    const batchToSend = pendingBatch;
-    const batchStart = pendingBatchStartIndex;
-    const batchBytes = pendingBatchBytes;
-    pendingBatch = [];
-    pendingBatchBytes = 0;
-    pendingBatchStartIndex = frameIndexCompleted + 1;
-
-    const batchNum = batchCountSent + 1;
     const uploadStart = performance.now();
-
-    emit({
-      step: 'uploading',
-      pct: computePipelinePercent('streaming', frameIndexCompleted + 1, totalFrames),
-      title: 'Uploading Frame Batch',
-      detail: `Uploading batch ${batchNum} (frames ${batchStart + 1}–${frameIndexCompleted + 1} of ${totalFrames}, ${Math.round(batchBytes / 1024)} KB)...`,
-      frameCurrent: frameIndexCompleted + 1,
-      frameTotal: totalFrames,
-      batchCurrent: batchNum,
-      batchTotal: estTotalBatches,
-    });
-
-    const chunkRes = await fetch(`/api/export/video/chunk/${encodeURIComponent(jobId)}`, {
+    const packed = packBinaryFrameBatch(batchItems);
+    const chunkRes = await fetch(`/api/export/video/chunk-bin/${encodeURIComponent(jobId)}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        startIndex: batchStart,
-        frames: batchToSend,
-      }),
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: packed,
       signal,
     });
     if (!chunkRes.ok) {
       throw new Error(
-        await readErrorMessage(chunkRes, `Failed uploading ${formatLabel} frames.`)
+        await readErrorMessage(chunkRes, `Failed streaming ${formatLabel} frame batch.`)
       );
     }
-
-    batchCountSent = batchNum;
+    const chunkJson = (await chunkRes.json()) as {
+      encodedFrame?: number;
+      receivedFrames?: number;
+      queuedPipeFrames?: number;
+    };
+    if (typeof chunkJson.encodedFrame === 'number') {
+      serverEncodedFrame = Math.max(serverEncodedFrame, chunkJson.encodedFrame);
+    }
+    if (typeof chunkJson.queuedPipeFrames === 'number') {
+      serverQueuedPipeFrames = chunkJson.queuedPipeFrames;
+    }
     const uploadMs = Math.round(performance.now() - uploadStart);
     console.info(
       formatExportLogEntry('ChunkUploaded', {
         jobId,
         batch: batchNum,
-        range: `${batchStart + 1}-${frameIndexCompleted + 1}/${totalFrames}`,
-        payloadKb: Math.round(batchBytes / 1024),
+        frames: batchItems.length,
+        payloadKb: Math.round(byteTotal / 1024),
         uploadMs,
+        encodedFrame: serverEncodedFrame,
+        queuedPipeFrames: serverQueuedPipeFrames,
         jsHeapMb: readJsHeapMemoryMb(),
       })
     );
   };
 
-  try {
-    for (let frame = 0; frame < totalFrames; frame++) {
+  const enqueueBatch = async (forceWaitAll = false) => {
+    if (pendingBatch.length > 0) {
+      while (inFlightUploads.size >= maxInFlightUploads) {
+        await Promise.race(inFlightUploads);
+      }
+      const batchItems = pendingBatch;
+      const batchBytes = pendingBatchBytes;
+      pendingBatch = [];
+      pendingBatchBytes = 0;
+      batchCountQueued += 1;
+      const batchNum = batchCountQueued;
+
+      const uploadPromise = sendBinaryBatch(batchItems, batchNum, batchBytes).finally(() => {
+        inFlightUploads.delete(uploadPromise);
+      });
+      inFlightUploads.add(uploadPromise);
+    }
+
+    if (forceWaitAll && inFlightUploads.size > 0) {
+      await Promise.all(inFlightUploads);
+    }
+  };
+
+  const waitForSegmentBackpressure = async (
+    segmentNumber: number,
+    segmentFrameCount: number,
+    renderedSoFar: number
+  ) => {
+    if (!streamingPipe) return;
+    let checks = 0;
+    while (
+      shouldPauseForServerBackpressure(serverQueuedPipeFrames, segmentFrameCount) &&
+      checks < 60
+    ) {
       if (signal?.aborted) {
         throw new Error(`${formatLabel} export cancelled.`);
       }
-
-      const tDrawStart = performance.now();
-      ctx.save();
-      if (preserveAlpha) {
-        ctx.clearRect(0, 0, outWidth, outHeight);
-      } else {
-        ctx.fillStyle = bgFill;
-        ctx.fillRect(0, 0, outWidth, outHeight);
-      }
-
-      for (const { layer, sprite, drawW, drawH } of loadedImages) {
-        const tf = computeLayerFrameTransform(
-          layer.motion,
-          frame,
-          config.fps,
-          totalFrames
-        );
-        if (tf.opacity <= 0.005) continue;
-
-        const cx = (layer.bbox.x + layer.bbox.width / 2) * renderScaleX;
-        const cy = (layer.bbox.y + layer.bbox.height / 2) * renderScaleY;
-
-        ctx.save();
-        ctx.globalAlpha = tf.opacity;
-        if (tf.blurPx > 0.1) {
-          ctx.filter = `blur(${(tf.blurPx * renderScaleX).toFixed(1)}px)`;
+      if (pauseController?.isPaused()) {
+        await pauseController.waitIfPaused(signal);
+        if (signal?.aborted) {
+          throw new Error(`${formatLabel} export cancelled.`);
         }
-        ctx.translate(cx + tf.translateX * renderScaleX, cy + tf.translateY * renderScaleY);
-        if (tf.rotateDeg !== 0) {
-          ctx.rotate((tf.rotateDeg * Math.PI) / 180);
+      }
+      checks += 1;
+      await new Promise((r) => setTimeout(r, 150));
+      if (signal?.aborted) {
+        throw new Error(`${formatLabel} export cancelled.`);
+      }
+      const statusRes = await fetch(`/api/export/video/status/${encodeURIComponent(jobId)}`, {
+        signal,
+      });
+      if (!statusRes.ok) break;
+      const st = (await statusRes.json()) as {
+        encodedFrame?: number;
+        queuedPipeFrames?: number;
+        status?: string;
+        error?: string;
+      };
+      if (st.status === 'error') {
+        throw new Error(st.error || `${formatLabel} video encoding failed.`);
+      }
+      if (typeof st.encodedFrame === 'number') {
+        serverEncodedFrame = Math.max(serverEncodedFrame, st.encodedFrame);
+      }
+      serverQueuedPipeFrames = st.queuedPipeFrames ?? 0;
+
+      const elapsedNow = getActiveElapsedMs();
+      const rate = computeExportEtaAndRate({
+        completedUnits: Math.max(1, renderedSoFar),
+        totalUnits: totalExportFrames,
+        elapsedMs: elapsedNow,
+      });
+      emit({
+        step: 'encoding',
+        pct: computeStreamingPipelinePercent({
+          renderedFrames: renderedSoFar,
+          encodedFrames: serverEncodedFrame,
+          totalFrames: totalExportFrames,
+        }),
+        title: `Segment ${segmentNumber}/${totalSegments} Encoder Pacing`,
+        detail: `Flushed Segment ${segmentNumber}/${totalSegments} · FFmpeg caught up to frame ${serverEncodedFrame}/${totalExportFrames}`,
+        frameCurrent: renderedSoFar,
+        frameTotal: totalExportFrames,
+        renderedCurrent: renderedSoFar,
+        encodedCurrent: serverEncodedFrame,
+        segmentCurrent: segmentNumber,
+        segmentTotal: totalSegments,
+        segmentFrameCurrent: segmentFrameCount,
+        segmentFrameTotal: segmentFrameCount,
+        dedupedFrames,
+        fpsRate: rate.unitsPerSec,
+        etaMs: rate.etaMs,
+      });
+    }
+  };
+
+  const checkpointPause = async (params: {
+    renderedSoFar: number;
+    segmentNumber: number;
+    segmentLocalCurrent: number;
+    segmentFrameTotal: number;
+    stageLabel: 'rendering' | 'encoding';
+  }): Promise<boolean> => {
+    if (!pauseController?.isPaused()) return false;
+    const prePausePct = highestPct;
+    console.info(
+      formatExportLogEntry('Paused', {
+        jobId,
+        segment: `${params.segmentNumber}/${totalSegments}`,
+        frame: `${params.renderedSoFar}/${totalExportFrames}`,
+        encodedServer: serverEncodedFrame,
+        activeElapsedMs: getActiveElapsedMs(),
+      })
+    );
+    emit({
+      step: 'paused',
+      paused: true,
+      pct: prePausePct,
+      title: `Export Paused · Segment ${params.segmentNumber}/${totalSegments}`,
+      detail: `Encoding halted cleanly at frame ${params.renderedSoFar}/${totalExportFrames}. Resume anytime or return to studio.`,
+      frameCurrent: params.renderedSoFar,
+      frameTotal: totalExportFrames,
+      renderedCurrent: params.renderedSoFar,
+      encodedCurrent: serverEncodedFrame,
+      segmentCurrent: params.segmentNumber,
+      segmentTotal: totalSegments,
+      segmentFrameCurrent: params.segmentLocalCurrent,
+      segmentFrameTotal: params.segmentFrameTotal,
+      dedupedFrames,
+      etaMs: null,
+      milestone: `Paused cleanly at Segment ${params.segmentNumber}/${totalSegments} (frame ${params.renderedSoFar}/${totalExportFrames})`,
+    });
+
+    const pausedDeltaMs = await pauseController.waitIfPaused(signal);
+    if (signal?.aborted) {
+      throw new Error(`${formatLabel} export cancelled.`);
+    }
+
+    console.info(
+      formatExportLogEntry('Resumed', {
+        jobId,
+        segment: `${params.segmentNumber}/${totalSegments}`,
+        frame: `${params.renderedSoFar}/${totalExportFrames}`,
+        pausedDeltaMs,
+      })
+    );
+    const rateNow = computeExportEtaAndRate({
+      completedUnits: Math.max(1, params.renderedSoFar),
+      totalUnits: totalExportFrames,
+      elapsedMs: getActiveElapsedMs(),
+    });
+    emit({
+      step: params.stageLabel,
+      paused: false,
+      pct: prePausePct,
+      title: `Resuming Segment ${params.segmentNumber}/${totalSegments}`,
+      detail: `Resumed live ${formatLabel} export at frame ${params.renderedSoFar}/${totalExportFrames}...`,
+      frameCurrent: params.renderedSoFar,
+      frameTotal: totalExportFrames,
+      renderedCurrent: params.renderedSoFar,
+      encodedCurrent: serverEncodedFrame,
+      segmentCurrent: params.segmentNumber,
+      segmentTotal: totalSegments,
+      segmentFrameCurrent: params.segmentLocalCurrent,
+      segmentFrameTotal: params.segmentFrameTotal,
+      dedupedFrames,
+      fpsRate: rateNow.unitsPerSec,
+      etaMs: rateNow.etaMs,
+      milestone: `Resumed export after ${formatElapsedTime(pausedDeltaMs)} pause`,
+    });
+    return true;
+  };
+
+  let lastSignature: string | null = null;
+  let hasPriorFrame = false;
+  let lastFrameDataUrl: string | undefined;
+
+  try {
+    // Process timeline in sequential bounded segments to keep client & server RAM bounded on long exports
+    for (const seg of segments) {
+      if (signal?.aborted) {
+        throw new Error(`${formatLabel} export cancelled.`);
+      }
+      await checkpointPause({
+        renderedSoFar: seg.startIndex,
+        segmentNumber: seg.segmentNumber,
+        segmentLocalCurrent: 0,
+        segmentFrameTotal: seg.frameCount,
+        stageLabel: serverEncodedFrame > 0 ? 'encoding' : 'rendering',
+      });
+
+      console.info(
+        formatExportLogEntry('SegmentStart', {
+          jobId,
+          segment: `${seg.segmentNumber}/${seg.totalSegments}`,
+          range: `${seg.startIndex + 1}-${seg.endIndex}`,
+          segmentFrames: seg.frameCount,
+          jsHeapMb: readJsHeapMemoryMb(),
+          elapsedMs: getActiveElapsedMs(),
+        })
+      );
+
+      for (let exportIdx = seg.startIndex; exportIdx < seg.endIndex; exportIdx++) {
+        if (signal?.aborted) {
+          throw new Error(`${formatLabel} export cancelled.`);
         }
-        ctx.scale(tf.scaleX, tf.scaleY);
-        ctx.drawImage(sprite, -drawW / 2, -drawH / 2, drawW, drawH);
-        ctx.restore();
-      }
-
-      ctx.restore();
-      const tEncStart = performance.now();
-      const frameUrl = encodePng
-        ? canvas.toDataURL('image/png')
-        : canvas.toDataURL('image/jpeg', 0.86);
-      const tEncEnd = performance.now();
-
-      pendingBatch.push(frameUrl);
-      pendingBatchBytes += frameUrl.length;
-
-      if (frame === 0 || (frame + 1) % 12 === 0 || frame === totalFrames - 1) {
-        console.info(
-          formatExportLogEntry('FrameRendered', {
-            frame: `${frame + 1}/${totalFrames}`,
-            drawMs: Math.round(tEncStart - tDrawStart),
-            encodeMs: Math.round(tEncEnd - tEncStart),
-            frameKb: Math.round(frameUrl.length / 1024),
-            pendingKb: Math.round(pendingBatchBytes / 1024),
-            jsHeapMb: readJsHeapMemoryMb(),
-            elapsedMs: Math.round(tEncEnd - startedAt),
-          })
-        );
-      }
-
-      if (frame % 4 === 0 || frame === totalFrames - 1) {
-        emit({
-          step: 'rendering',
-          pct: computePipelinePercent('streaming', frame + 1, totalFrames),
-          title: 'Rendering Animation Frames',
-          detail: `Rendering Frame ${frame + 1} / ${totalFrames}`,
-          frameCurrent: frame + 1,
-          frameTotal: totalFrames,
-          batchCurrent: batchCountSent,
-          batchTotal: estTotalBatches,
+        await checkpointPause({
+          renderedSoFar: exportIdx,
+          segmentNumber: seg.segmentNumber,
+          segmentLocalCurrent: exportIdx - seg.startIndex,
+          segmentFrameTotal: seg.frameCount,
+          stageLabel: serverEncodedFrame > 0 ? 'encoding' : 'rendering',
         });
-        await new Promise((r) => setTimeout(r, 0));
+
+        const sourceFrame = frameSchedule[exportIdx];
+        const segLocalCurrent = exportIdx - seg.startIndex + 1;
+        const tDrawStart = performance.now();
+
+        const frameTransforms = loadedImages.map(({ layer, sprite, drawW, drawH }) => ({
+          layer,
+          sprite,
+          drawW,
+          drawH,
+          tf: computeLayerFrameTransform(layer.motion, sourceFrame, config.fps, timelineFrames),
+        }));
+
+        const sig = buildFrameTransformSignature(
+          frameTransforms.map((item) => ({
+            layerId: item.layer.id,
+            ...item.tf,
+          }))
+        );
+
+        let frameBytes: Uint8Array;
+        let isRepeatFrame = false;
+        let drawMs = 0;
+        let encodeMs = 0;
+        let previewForFrame: string | undefined;
+
+        if (sig === lastSignature && hasPriorFrame && exportIdx > 0) {
+          // 0-byte repeat marker: server pipe/disk encoder reuses previous encoded buffer with zero network transfer
+          frameBytes = new Uint8Array(0);
+          isRepeatFrame = true;
+          dedupedFrames += 1;
+        } else {
+          ctx.save();
+          if (preserveAlpha) {
+            ctx.clearRect(0, 0, outWidth, outHeight);
+          } else {
+            ctx.fillStyle = bgFill;
+            ctx.fillRect(0, 0, outWidth, outHeight);
+          }
+
+          for (const { layer, sprite, drawW, drawH, tf } of frameTransforms) {
+            if (tf.opacity <= 0.005) continue;
+
+            const cx = (layer.bbox.x + layer.bbox.width / 2) * renderScaleX;
+            const cy = (layer.bbox.y + layer.bbox.height / 2) * renderScaleY;
+
+            ctx.save();
+            ctx.globalAlpha = tf.opacity;
+            if (tf.blurPx > 0.1) {
+              ctx.filter = `blur(${(tf.blurPx * renderScaleX).toFixed(1)}px)`;
+            }
+            ctx.translate(cx + tf.translateX * renderScaleX, cy + tf.translateY * renderScaleY);
+            if (tf.rotateDeg !== 0) {
+              ctx.rotate((tf.rotateDeg * Math.PI) / 180);
+            }
+            ctx.scale(tf.scaleX, tf.scaleY);
+            ctx.drawImage(sprite, -drawW / 2, -drawH / 2, drawW, drawH);
+            ctx.restore();
+          }
+          ctx.restore();
+
+          const tEncStart = performance.now();
+          const frameUrl = encodePng
+            ? canvas.toDataURL('image/png')
+            : canvas.toDataURL('image/jpeg', 0.85);
+          const tEncEnd = performance.now();
+
+          drawMs = Math.round(tEncStart - tDrawStart);
+          encodeMs = Math.round(tEncEnd - tEncStart);
+          frameBytes = dataUrlToUint8Array(frameUrl);
+          lastSignature = sig;
+          hasPriorFrame = true;
+          lastFrameDataUrl = frameUrl;
+        }
+
+        // Capture lightweight UI preview every 4 newly rendered frames (or segment/timeline bounds)
+        if (
+          !isRepeatFrame &&
+          (exportIdx === seg.startIndex ||
+            exportIdx % 4 === 0 ||
+            exportIdx === seg.endIndex - 1)
+        ) {
+          if (!encodePng && lastFrameDataUrl) {
+            previewForFrame = lastFrameDataUrl;
+          } else if (previewCtx) {
+            previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+            if (!preserveAlpha) {
+              previewCtx.fillStyle = bgFill;
+              previewCtx.fillRect(0, 0, previewCanvas.width, previewCanvas.height);
+            }
+            previewCtx.drawImage(canvas, 0, 0, previewCanvas.width, previewCanvas.height);
+            previewForFrame = previewCanvas.toDataURL('image/png');
+          }
+        }
+
+        pendingBatch.push({ index: exportIdx, bytes: frameBytes });
+        pendingBatchBytes += frameBytes.byteLength;
+
+        if (
+          exportIdx === 0 ||
+          (exportIdx + 1) % 15 === 0 ||
+          exportIdx === seg.endIndex - 1
+        ) {
+          console.info(
+            formatExportLogEntry('FrameRendered', {
+              segment: `${seg.segmentNumber}/${seg.totalSegments}`,
+              frame: `${exportIdx + 1}/${totalExportFrames}`,
+              dedupedFrames,
+              drawMs,
+              encodeMs,
+              frameKb: Math.round(frameBytes.byteLength / 1024),
+              encodedServer: serverEncodedFrame,
+              jsHeapMb: readJsHeapMemoryMb(),
+              elapsedMs: Math.round(performance.now() - startedAt),
+            })
+          );
+        }
+
+        // Flush batch cleanly on size/count limit or end of the current sequential segment
+        if (
+          pendingBatch.length >= maxBatchFrames ||
+          pendingBatchBytes >= maxBatchBytes ||
+          exportIdx === seg.endIndex - 1
+        ) {
+          await enqueueBatch(false);
+        }
+
+        if (exportIdx % 4 === 0 || exportIdx === seg.endIndex - 1) {
+          const elapsedNow = getActiveElapsedMs();
+          const rate = computeExportEtaAndRate({
+            completedUnits: Math.max(1, exportIdx + 1),
+            totalUnits: totalExportFrames,
+            elapsedMs: elapsedNow,
+          });
+          const pct = computeStreamingPipelinePercent({
+            renderedFrames: exportIdx + 1,
+            encodedFrames: serverEncodedFrame,
+            totalFrames: totalExportFrames,
+          });
+          emit({
+            step: serverEncodedFrame > 0 ? 'encoding' : 'rendering',
+            pct,
+            title:
+              serverEncodedFrame > 0
+                ? `Segment ${seg.segmentNumber}/${seg.totalSegments} · Live ${formatLabel}`
+                : `Segment ${seg.segmentNumber}/${seg.totalSegments} · Rendering`,
+            detail: `Segment ${seg.segmentNumber}/${seg.totalSegments} (${segLocalCurrent}/${seg.frameCount}) · Rendered ${exportIdx + 1}/${totalExportFrames} · Encoded ${serverEncodedFrame}/${totalExportFrames}`,
+            frameCurrent: exportIdx + 1,
+            frameTotal: totalExportFrames,
+            renderedCurrent: exportIdx + 1,
+            encodedCurrent: serverEncodedFrame,
+            batchCurrent: batchCountQueued,
+            batchTotal: estTotalBatches,
+            segmentCurrent: seg.segmentNumber,
+            segmentTotal: seg.totalSegments,
+            segmentFrameCurrent: segLocalCurrent,
+            segmentFrameTotal: seg.frameCount,
+            dedupedFrames,
+            fpsRate: rate.unitsPerSec,
+            etaMs: rate.etaMs,
+            previewDataUrl: previewForFrame,
+            milestone:
+              exportIdx === 0
+                ? `Started Segment 1/${seg.totalSegments} synthesis`
+                : dedupedFrames > 0 && exportIdx === totalExportFrames - 1
+                ? `Instant-cached ${dedupedFrames} identical hold frames (0 ms)`
+                : undefined,
+          });
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
 
-      if (
-        pendingBatch.length >= maxBatchFrames ||
-        pendingBatchBytes >= maxBatchBytes ||
-        frame === totalFrames - 1
-      ) {
-        await flushBatch(frame);
+      // Drain and synchronize the active segment before moving to the next segment
+      await enqueueBatch(true);
+      await waitForSegmentBackpressure(seg.segmentNumber, seg.frameCount, seg.endIndex);
+
+      // Explicitly release transient segment data URLs and yield briefly for browser GC headroom
+      lastFrameDataUrl = undefined;
+      pendingBatch = [];
+      pendingBatchBytes = 0;
+
+      console.info(
+        formatExportLogEntry('SegmentCompleted', {
+          jobId,
+          segment: `${seg.segmentNumber}/${seg.totalSegments}`,
+          rendered: `${seg.endIndex}/${totalExportFrames}`,
+          encodedServer: serverEncodedFrame,
+          queuedPipeFrames: serverQueuedPipeFrames,
+          dedupedFrames,
+          jsHeapMb: readJsHeapMemoryMb(),
+          elapsedMs: getActiveElapsedMs(),
+        })
+      );
+
+      if (seg.segmentNumber < seg.totalSegments) {
+        const segElapsed = getActiveElapsedMs();
+        const segRate = computeExportEtaAndRate({
+          completedUnits: Math.max(1, seg.endIndex),
+          totalUnits: totalExportFrames,
+          elapsedMs: segElapsed,
+        });
+        emit({
+          step: serverEncodedFrame > 0 ? 'encoding' : 'rendering',
+          pct: computeStreamingPipelinePercent({
+            renderedFrames: seg.endIndex,
+            encodedFrames: serverEncodedFrame,
+            totalFrames: totalExportFrames,
+          }),
+          title: `Segment ${seg.segmentNumber}/${seg.totalSegments} Flushed`,
+          detail: `Completed Segment ${seg.segmentNumber}/${seg.totalSegments} · Starting next segment...`,
+          frameCurrent: seg.endIndex,
+          frameTotal: totalExportFrames,
+          renderedCurrent: seg.endIndex,
+          encodedCurrent: serverEncodedFrame,
+          segmentCurrent: seg.segmentNumber,
+          segmentTotal: seg.totalSegments,
+          segmentFrameCurrent: seg.frameCount,
+          segmentFrameTotal: seg.frameCount,
+          dedupedFrames,
+          fpsRate: segRate.unitsPerSec,
+          etaMs: segRate.etaMs,
+          milestone: `Flushed Segment ${seg.segmentNumber}/${seg.totalSegments} (frames ${seg.startIndex + 1}–${seg.endIndex})`,
+        });
+        await new Promise((r) => setTimeout(r, 8));
       }
     }
 
@@ -366,24 +792,15 @@ export async function exportCompositionVideo({
         ? 'Encoding Animated GIF'
         : 'Encoding H.264 MP4';
 
-    emit({
-      step: format === 'gif' ? 'palette' : 'encoding',
-      pct: computePipelinePercent(format === 'gif' ? 'palette' : 'encoding', 0, totalFrames),
-      title: format === 'gif' ? 'Generating Color Palette' : encodeTitle,
-      detail:
-        format === 'gif'
-          ? 'Building optimal color palette across rendered frames...'
-          : `Starting ${formatLabel} encoder (0 / ${totalFrames} frames)...`,
-      frameCurrent: 0,
-      frameTotal: totalFrames,
-    });
-
     console.info(
       formatExportLogEntry('ServerEncodeStart', {
         jobId,
         format: formatLabel,
-        totalFrames,
-        batchesSent: batchCountSent,
+        totalFrames: totalExportFrames,
+        segments: totalSegments,
+        dedupedFrames,
+        batchesSent: batchCountQueued,
+        alreadyEncoded: serverEncodedFrame,
         jsHeapMb: readJsHeapMemoryMb(),
         elapsedMs: Math.round(performance.now() - startedAt),
       })
@@ -397,8 +814,8 @@ export async function exportCompositionVideo({
       throw new Error(await readErrorMessage(finishRes, `${formatLabel} encoding failed.`));
     }
 
-    const pollDeadline = Date.now() + 5 * 60 * 1000;
-    let lastLoggedFrame = -1;
+    let lastProgressAt = Date.now();
+    let lastObservedFrame = serverEncodedFrame;
     let lastLoggedPhase = '';
     let pollCount = 0;
 
@@ -406,10 +823,20 @@ export async function exportCompositionVideo({
       if (signal?.aborted) {
         throw new Error(`${formatLabel} export cancelled.`);
       }
-      if (Date.now() > pollDeadline) {
-        throw new Error(`${formatLabel} encoding timed out.`);
+      const didPauseInPoll = await checkpointPause({
+        renderedSoFar: totalExportFrames,
+        segmentNumber: totalSegments,
+        segmentLocalCurrent: segments[totalSegments - 1]?.frameCount ?? totalExportFrames,
+        segmentFrameTotal: segments[totalSegments - 1]?.frameCount ?? totalExportFrames,
+        stageLabel: 'encoding',
+      });
+      if (didPauseInPoll) {
+        lastProgressAt = Date.now();
       }
-      await new Promise((r) => setTimeout(r, 300));
+      if (Date.now() - lastProgressAt > 120_000) {
+        throw new Error(`${formatLabel} encoding stalled without encoder progress.`);
+      }
+      await new Promise((r) => setTimeout(r, 220));
       if (signal?.aborted) {
         throw new Error(`${formatLabel} export cancelled.`);
       }
@@ -423,6 +850,7 @@ export async function exportCompositionVideo({
       const statusJson = (await statusRes.json()) as {
         status: 'uploading' | 'encoding' | 'done' | 'error' | 'cancelled';
         phase?: 'uploading' | 'palette' | 'encoding' | 'metadata' | 'done' | 'error' | 'cancelled';
+        receivedFrames?: number;
         encodedFrame: number;
         totalFrames: number;
         error?: string;
@@ -430,13 +858,19 @@ export async function exportCompositionVideo({
 
       pollCount += 1;
       const serverPhase = statusJson.phase ?? statusJson.status;
+      if (
+        statusJson.encodedFrame > lastObservedFrame ||
+        serverPhase !== lastLoggedPhase
+      ) {
+        lastProgressAt = Date.now();
+      }
 
       if (
-        statusJson.encodedFrame !== lastLoggedFrame ||
+        statusJson.encodedFrame !== lastObservedFrame ||
         serverPhase !== lastLoggedPhase ||
         pollCount % 10 === 0
       ) {
-        lastLoggedFrame = statusJson.encodedFrame;
+        lastObservedFrame = statusJson.encodedFrame;
         lastLoggedPhase = serverPhase;
         console.info(
           formatExportLogEntry('EncodePoll', {
@@ -445,7 +879,7 @@ export async function exportCompositionVideo({
             phase: serverPhase,
             encodedFrame: `${statusJson.encodedFrame}/${statusJson.totalFrames}`,
             jsHeapMb: readJsHeapMemoryMb(),
-            elapsedMs: Math.round(performance.now() - startedAt),
+            elapsedMs: getActiveElapsedMs(),
           })
         );
       }
@@ -457,51 +891,88 @@ export async function exportCompositionVideo({
         break;
       }
 
+      const elapsedNow = getActiveElapsedMs();
+      const rate = computeExportEtaAndRate({
+        completedUnits: Math.max(1, statusJson.encodedFrame),
+        totalUnits: statusJson.totalFrames,
+        elapsedMs: elapsedNow,
+      });
+
       if (serverPhase === 'palette') {
         emit({
           step: 'palette',
-          pct: computePipelinePercent('palette', 0.5, 1),
+          pct: computeStreamingPipelinePercent({
+            renderedFrames: totalExportFrames,
+            encodedFrames: statusJson.encodedFrame,
+            totalFrames: totalExportFrames,
+            serverPhase: 'palette',
+          }),
           title: 'Generating Color Palette',
           detail: 'Analyzing colors across frames for crisp GIF palette...',
-          frameCurrent: 0,
-          frameTotal: statusJson.totalFrames,
+          frameCurrent: totalExportFrames,
+          frameTotal: totalExportFrames,
+          renderedCurrent: totalExportFrames,
+          encodedCurrent: statusJson.encodedFrame,
+          dedupedFrames,
+          segmentCurrent: totalSegments,
+          segmentTotal: totalSegments,
+          fpsRate: rate.unitsPerSec,
+          etaMs: rate.etaMs,
+          milestone: 'Optimizing adaptive GIF color palette',
         });
       } else if (serverPhase === 'metadata') {
         emit({
           step: 'metadata',
-          pct: computePipelinePercent('metadata', 1, 1),
-          title: 'Writing Metadata',
-          detail: `Finalizing ${formatLabel} container headers & fast-start index...`,
+          pct: 96,
+          title: 'Writing Metadata & Fast-Start Index',
+          detail: `Finalizing ${formatLabel} container headers...`,
           frameCurrent: statusJson.totalFrames,
           frameTotal: statusJson.totalFrames,
+          renderedCurrent: totalExportFrames,
+          encodedCurrent: statusJson.totalFrames,
+          dedupedFrames,
+          segmentCurrent: totalSegments,
+          segmentTotal: totalSegments,
+          fpsRate: rate.unitsPerSec,
+          etaMs: 300,
+          milestone: `Writing ${formatLabel} container headers & moov atom`,
         });
       } else {
-        const encPct = computePipelinePercent(
-          'encoding',
-          statusJson.encodedFrame,
-          statusJson.totalFrames
-        );
+        const encPct = computeStreamingPipelinePercent({
+          renderedFrames: totalExportFrames,
+          encodedFrames: statusJson.encodedFrame,
+          totalFrames: totalExportFrames,
+          serverPhase: 'encoding',
+        });
         emit({
           step: 'encoding',
           pct: encPct,
           title: encodeTitle,
-          detail:
-            statusJson.encodedFrame > 0
-              ? `Encoding Frame ${statusJson.encodedFrame} / ${statusJson.totalFrames}`
-              : `Initializing ${formatLabel} frame encoder...`,
+          detail: `Encoding Frame ${statusJson.encodedFrame} / ${statusJson.totalFrames}`,
           frameCurrent: statusJson.encodedFrame,
           frameTotal: statusJson.totalFrames,
+          renderedCurrent: totalExportFrames,
+          encodedCurrent: statusJson.encodedFrame,
+          dedupedFrames,
+          segmentCurrent: totalSegments,
+          segmentTotal: totalSegments,
+          fpsRate: rate.unitsPerSec,
+          etaMs: rate.etaMs,
         });
       }
     }
 
     emit({
       step: 'metadata',
-      pct: computePipelinePercent('metadata', 1, 1),
-      title: 'Writing Metadata',
-      detail: `Finalizing ${formatLabel} stream & preparing download...`,
-      frameCurrent: totalFrames,
-      frameTotal: totalFrames,
+      pct: 97,
+      title: 'Finalizing Stream & Container',
+      detail: `Preparing ${filename} for download...`,
+      frameCurrent: totalExportFrames,
+      frameTotal: totalExportFrames,
+      renderedCurrent: totalExportFrames,
+      encodedCurrent: totalExportFrames,
+      dedupedFrames,
+      etaMs: 200,
     });
 
     const dlRes = await fetch(`/api/export/video/download/${encodeURIComponent(jobId)}`, {
@@ -513,11 +984,14 @@ export async function exportCompositionVideo({
 
     emit({
       step: 'downloading',
-      pct: 98,
+      pct: 99,
       title: `Downloading ${formatLabel}`,
       detail: `Saving ${filename} to your device...`,
-      frameCurrent: totalFrames,
-      frameTotal: totalFrames,
+      frameCurrent: totalExportFrames,
+      frameTotal: totalExportFrames,
+      renderedCurrent: totalExportFrames,
+      encodedCurrent: totalExportFrames,
+      dedupedFrames,
     });
 
     const blob = await dlRes.blob();
@@ -532,13 +1006,21 @@ export async function exportCompositionVideo({
     setTimeout(() => a.remove(), 250);
     setTimeout(() => URL.revokeObjectURL(url), 15000);
 
+    const totalMs = getActiveElapsedMs();
+    const finalRate = computeExportEtaAndRate({
+      completedUnits: totalExportFrames,
+      totalUnits: totalExportFrames,
+      elapsedMs: totalMs,
+    });
+
     console.info(
       formatExportLogEntry('Completed', {
         jobId,
         format: formatLabel,
         filename,
         sizeKb: Math.round(blob.size / 1024),
-        totalElapsedMs: Math.round(performance.now() - startedAt),
+        dedupedFrames,
+        totalElapsedMs: totalMs,
         jsHeapMb: readJsHeapMemoryMb(),
       })
     );
@@ -547,9 +1029,18 @@ export async function exportCompositionVideo({
       step: 'done',
       pct: 100,
       title: `${formatLabel} Export Complete`,
-      detail: `Downloaded ${filename} (${Math.round(blob.size / 1024)} KB)`,
-      frameCurrent: totalFrames,
-      frameTotal: totalFrames,
+      detail: `Saved ${filename} (${Math.round(blob.size / 1024)} KB)`,
+      frameCurrent: totalExportFrames,
+      frameTotal: totalExportFrames,
+      renderedCurrent: totalExportFrames,
+      encodedCurrent: totalExportFrames,
+      dedupedFrames,
+      segmentCurrent: totalSegments,
+      segmentTotal: totalSegments,
+      fpsRate: finalRate.unitsPerSec,
+      etaMs: 0,
+      outputBytes: blob.size,
+      milestone: `Export complete · ${filename} ready`,
     });
   } catch (err) {
     console.warn(
@@ -565,6 +1056,18 @@ export async function exportCompositionVideo({
     throw err;
   } finally {
     signal?.removeEventListener('abort', onAbort);
+    lastFrameDataUrl = undefined;
+    pendingBatch = [];
+    canvas.width = 0;
+    canvas.height = 0;
+    previewCanvas.width = 0;
+    previewCanvas.height = 0;
+    for (const item of loadedImages) {
+      if (item.sprite instanceof HTMLCanvasElement) {
+        item.sprite.width = 0;
+        item.sprite.height = 0;
+      }
+    }
   }
 }
 

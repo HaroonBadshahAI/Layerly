@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Layers, Play, Code2, Download, AlertCircle, Info, Sun, Moon, X } from 'lucide-react';
+import { Layers, Play, Pause, Code2, Download, AlertCircle, Info, Sun, Moon, X } from 'lucide-react';
 import type {
   AppTheme,
   CleanupOptions,
@@ -18,6 +18,7 @@ import { DEFAULT_STITCH_ASSET_URL, SAMPLE_SCENES } from './utils/presets';
 import {
   analyzeManualCropBox,
   analyzeSourceToCodeSpec,
+  computeBoxExternalIntruderMask,
   computeLayerOpaqueMaskRegion,
   downloadDataUrl,
   exportRemotionZipBundle,
@@ -59,7 +60,11 @@ import {
 import { generateRealCodeFromSpec, type CodeOutputFormat } from './utils/imageToCode';
 import { parseGeminiApiError } from './utils/aiErrors';
 import { exportCompositionVideo, type VideoExportFormat } from './utils/videoRenderer';
-import type { ExportStageDetail } from './utils/videoExportHelpers';
+import {
+  createExportPauseController,
+  type ExportPauseController,
+  type ExportStageDetail,
+} from './utils/videoExportHelpers';
 import { sanitizeLayerFilename } from './utils/remotionCodegen';
 import { computeAlignBox, type AlignOperation } from './utils/canvasGuides';
 import { buildMergedLayerRecord, duplicateLayerRecord } from './utils/layerOps';
@@ -100,6 +105,8 @@ function cleanupEqual(a: CleanupOptions, b: CleanupOptions): boolean {
     a.defringe === b.defringe &&
     Boolean(a.useLocalCropBg) === Boolean(b.useLocalCropBg) &&
     Boolean(a.preserveMultiColorObject) === Boolean(b.preserveMultiColorObject) &&
+    Boolean(a.openCvGrabCut) === Boolean(b.openCvGrabCut) &&
+    Boolean(a.openCvAdaptiveMatte) === Boolean(b.openCvAdaptiveMatte) &&
     a.seedPoint?.x === b.seedPoint?.x &&
     a.seedPoint?.y === b.seedPoint?.y
   );
@@ -136,7 +143,8 @@ function layersEqual(a: PersistedLayer, b: PersistedLayer): boolean {
     motionEqual(a.motion, b.motion) &&
     maskRegionsEqual(a.selectionMask, b.selectionMask) &&
     maskRegionsEqual(a.erasedMask, b.erasedMask) &&
-    maskRegionsEqual(a.restoredMask, b.restoredMask)
+    maskRegionsEqual(a.restoredMask, b.restoredMask) &&
+    maskRegionsEqual(a.inpaintMask, b.inpaintMask)
   );
 }
 
@@ -171,12 +179,18 @@ function areSnapshotsEqual(a: StudioSnapshot, b: StudioSnapshot): boolean {
   return true;
 }
 
-function getLayerMaskSet(layer: Pick<PersistedLayer, 'isParentBase' | 'selectionMask' | 'erasedMask' | 'restoredMask'>) {
+function getLayerMaskSet(
+  layer: Pick<
+    PersistedLayer,
+    'isParentBase' | 'selectionMask' | 'erasedMask' | 'restoredMask' | 'inpaintMask'
+  >
+) {
   return {
     isParentBase: layer.isParentBase,
     selectionMask: layer.selectionMask,
     erasedMask: layer.erasedMask,
     restoredMask: layer.restoredMask,
+    inpaintMask: layer.inpaintMask,
   };
 }
 
@@ -273,11 +287,23 @@ export default function App() {
   const [exportModalOpen, setExportModalOpen] = useState(false);
 
   const [isExportingMp4, setIsExportingMp4] = useState(false);
+  const [isExportPaused, setIsExportPaused] = useState(false);
+  const [isZippingExport, setIsZippingExport] = useState(false);
   const [mp4Progress, setMp4Progress] = useState(0);
   const [mp4Phase, setMp4Phase] = useState('');
   const [exportDetail, setExportDetail] = useState<ExportStageDetail | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const mp4AbortRef = useRef<AbortController | null>(null);
+  const exportPauseRef = useRef<ExportPauseController | null>(null);
+
+  const isExportActive = isExportingMp4 || isZippingExport;
+  const isExportActiveRef = useRef(isExportActive);
+  isExportActiveRef.current = isExportActive;
+
+  // Workspace editing is locked only while export encoding is actively running (unlocked when paused)
+  const isExportLocked = (isExportingMp4 && !isExportPaused) || isZippingExport;
+  const isExportLockedRef = useRef(isExportLocked);
+  isExportLockedRef.current = isExportLocked;
 
   const [codeTheme, setCodeTheme] = useState<MotionStyleTheme>('clean-ui');
   const [codeFormat, setCodeFormat] = useState<CodeOutputFormat>('remotion-tsx');
@@ -312,7 +338,8 @@ export default function App() {
       activeSelectionMask: null,
     },
     areSnapshotsEqual,
-    handleHistoryJump
+    handleHistoryJump,
+    isExportLocked
   );
 
   const resetStudioSnapshot = useCallback(
@@ -450,6 +477,7 @@ export default function App() {
         selectionMask?: LayerMaskRegion;
         erasedMask?: LayerMaskRegion;
         restoredMask?: LayerMaskRegion;
+        inpaintMask?: LayerMaskRegion;
       },
       startFrame: number
     ): PersistedLayer => {
@@ -457,6 +485,7 @@ export default function App() {
         tolerance: spec.cleanup?.tolerance ?? 24,
         edgeFeather: spec.cleanup?.edgeFeather ?? 1,
         maskExpand: spec.cleanup?.maskExpand ?? 0,
+        erasedFeather: spec.cleanup?.erasedFeather ?? (spec.erasedMask ? 1 : undefined),
         punchInteriorHoles: spec.cleanup?.punchInteriorHoles ?? false,
         preserveEnclosedChildren: spec.cleanup?.preserveEnclosedChildren ?? true,
         defringe: spec.cleanup?.defringe ?? true,
@@ -464,6 +493,8 @@ export default function App() {
         bgColor: loaded.bgColor,
         useLocalCropBg: spec.cleanup?.useLocalCropBg,
         preserveMultiColorObject: spec.cleanup?.preserveMultiColorObject,
+        openCvGrabCut: spec.cleanup?.openCvGrabCut,
+        openCvAdaptiveMatte: spec.cleanup?.openCvAdaptiveMatte ?? true,
       };
 
       return {
@@ -482,6 +513,7 @@ export default function App() {
         selectionMask: spec.selectionMask,
         erasedMask: spec.erasedMask,
         restoredMask: spec.restoredMask,
+        inpaintMask: spec.inpaintMask,
         cleanup,
         motion: {
           preset: spec.preset,
@@ -579,7 +611,9 @@ export default function App() {
         const sample = SAMPLE_SCENES.find((s) => s.id === presetId);
         if (sample) {
           const presetStagger = sample.defaultLayers.length >= 10 ? 3 : 6;
-          const initialLayers = sample.defaultLayers.map((def, idx) => {
+          let workingPresetLayers: PersistedLayer[] = [];
+          for (let idx = 0; idx < sample.defaultLayers.length; idx++) {
+            const def = sample.defaultLayers[idx];
             const bbox = normalizedBoxToPixelBox(def.box, loaded.width, loaded.height);
             const seedPoint = def.seedPointNorm
               ? {
@@ -599,8 +633,9 @@ export default function App() {
                   ),
                 }
               : undefined;
+            const erasedMask = computeBoxExternalIntruderMask(loaded, bbox, seedPoint);
 
-            return buildLayerFromSpec(
+            const created = buildLayerFromSpec(
               loaded,
               {
                 name: def.name,
@@ -610,6 +645,7 @@ export default function App() {
                 zIndex: def.zIndex,
                 preset: def.preset,
                 sourceMethod: 'ai-scan',
+                erasedMask,
                 cleanup: {
                   tolerance: def.tolerance ?? 24,
                   punchInteriorHoles: def.punchInteriorHoles,
@@ -622,24 +658,31 @@ export default function App() {
               },
               idx * presetStagger
             );
-          });
+            workingPresetLayers.push(created);
+          }
           resetStudioSnapshot({
-            layers: initialLayers,
-            selectedLayerId: initialLayers[initialLayers.length - 1]?.id ?? null,
+            layers: workingPresetLayers,
+            selectedLayerId: workingPresetLayers[workingPresetLayers.length - 1]?.id ?? null,
             compConfig: nextConfig,
             activeSelectionMask: null,
           });
         } else {
           // Run shape & object scan off the main thread for custom uploaded images
           const detected = await segmentationWorkerClient.scanShapes(sampleId, loaded, 38);
-          const scannedLayers = detected.map((reg, idx) => {
+          let workingScanned: PersistedLayer[] = [];
+          for (let idx = 0; idx < detected.length; idx++) {
+            const reg = detected[idx];
             const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
-            return buildLayerFromSpec(
+            const enclosingParent = findEnclosingParentLayer(reg.bbox, workingScanned);
+            const baseLabel =
+              reg.label ??
+              (isObj
+                ? `Object (${reg.shape})`
+                : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)} Layer`);
+            const created = buildLayerFromSpec(
               loaded,
               {
-                name: isObj
-                  ? `Object ${idx + 1} (${reg.shape})`
-                  : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)} Layer ${idx + 1}`,
+                name: `${baseLabel} ${idx + 1}`,
                 category: reg.category,
                 shape: reg.shape,
                 bbox: reg.bbox,
@@ -651,6 +694,8 @@ export default function App() {
                     ? 'scale-fade'
                     : 'slide-up',
                 sourceMethod: 'shape-scan',
+                parentLayerId: enclosingParent?.id ?? null,
+                erasedMask: reg.erasedMask,
                 cleanup: {
                   seedPoint: reg.seedPoint,
                   punchInteriorHoles: false,
@@ -660,10 +705,17 @@ export default function App() {
               },
               idx * 6
             );
-          });
+            const { updatedExisting, finalLayer } = applyOuterLayerExclusionAndHierarchy(
+              loaded,
+              workingScanned,
+              created,
+              enclosingParent
+            );
+            workingScanned = [...updatedExisting, finalLayer];
+          }
           resetStudioSnapshot({
-            layers: scannedLayers,
-            selectedLayerId: scannedLayers[0]?.id ?? null,
+            layers: workingScanned,
+            selectedLayerId: workingScanned[0]?.id ?? null,
             compConfig: nextConfig,
             activeSelectionMask: null,
           });
@@ -847,12 +899,15 @@ export default function App() {
       const idx = workingLayers.length;
       const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
       const enclosingParent = findEnclosingParentLayer(reg.bbox, workingLayers);
+      const baseLabel =
+        reg.label ??
+        (isObj
+          ? `Object (${reg.shape})`
+          : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)}`);
       const created = buildLayerFromSpec(
         loaded,
         {
-          name: isObj
-            ? `Object ${idx + 1} (${reg.shape})`
-            : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)} ${idx + 1}`,
+          name: `${baseLabel} ${idx + 1}`,
           category: reg.category,
           shape: reg.shape,
           bbox: reg.bbox,
@@ -865,6 +920,7 @@ export default function App() {
               : 'slide-up',
           sourceMethod: 'shape-scan',
           parentLayerId: enclosingParent?.id ?? null,
+          erasedMask: reg.erasedMask,
           cleanup: {
             seedPoint: reg.seedPoint,
             punchInteriorHoles: false,
@@ -1003,6 +1059,7 @@ export default function App() {
         maxZ += 1;
         const idx = workingLayers.length;
         const enclosingParent = findEnclosingParentLayer(bbox, workingLayers);
+        const erasedMask = computeBoxExternalIntruderMask(loaded, bbox);
         const created = buildLayerFromSpec(
           loaded,
           {
@@ -1015,6 +1072,7 @@ export default function App() {
             sourceMethod: 'ai-scan',
             confidence: item.confidence ?? 0.95,
             parentLayerId: enclosingParent?.id ?? null,
+            erasedMask,
             cleanup: {
               punchInteriorHoles: item.punchInteriorHoles,
               preserveEnclosedChildren: item.preserveEnclosedChildren,
@@ -1079,19 +1137,28 @@ export default function App() {
     excludeId?: string
   ): PersistedLayer | null => {
     const childArea = Math.max(1, childBox.width * childBox.height);
+    const margin = 8;
     let best: PersistedLayer | null = null;
     let bestArea = Infinity;
     for (const candidate of existingLayers) {
       if (candidate.id === excludeId || candidate.isParentBase || !candidate.visible) continue;
       const candArea = candidate.bbox.width * candidate.bbox.height;
       if (candArea < childArea * 1.35) continue;
+      if (
+        childBox.x < candidate.bbox.x - margin ||
+        childBox.y < candidate.bbox.y - margin ||
+        childBox.x + childBox.width > candidate.bbox.x + candidate.bbox.width + margin ||
+        childBox.y + childBox.height > candidate.bbox.y + candidate.bbox.height + margin
+      ) {
+        continue;
+      }
       const ix1 = Math.max(childBox.x, candidate.bbox.x);
       const iy1 = Math.max(childBox.y, candidate.bbox.y);
       const ix2 = Math.min(childBox.x + childBox.width, candidate.bbox.x + candidate.bbox.width);
       const iy2 = Math.min(childBox.y + childBox.height, candidate.bbox.y + candidate.bbox.height);
       if (ix2 <= ix1 || iy2 <= iy1) continue;
       const interArea = (ix2 - ix1) * (iy2 - iy1);
-      if (interArea >= childArea * 0.7 && candArea < bestArea) {
+      if (interArea >= childArea * 0.8 && candArea < bestArea) {
         best = candidate;
         bestArea = candArea;
       }
@@ -1259,11 +1326,13 @@ export default function App() {
       const localLayer = buildLayerFromSpec(
         loaded,
         {
-          name: isObj
-            ? `Smart Object (${localReg.shape})`
-            : `Smart Selected ${
-                localReg.shape.charAt(0).toUpperCase() + localReg.shape.slice(1)
-              }`,
+          name:
+            localReg.label ??
+            (isObj
+              ? `Smart Object (${localReg.shape})`
+              : `Smart Selected ${
+                  localReg.shape.charAt(0).toUpperCase() + localReg.shape.slice(1)
+                }`),
           category: localReg.category,
           shape: localReg.shape,
           bbox: localReg.bbox,
@@ -1271,6 +1340,7 @@ export default function App() {
           preset: isObj ? 'scale-fade' : 'pop-spring',
           sourceMethod: 'smart-select',
           parentLayerId: enclosingParent?.id ?? null,
+          erasedMask: localReg.erasedMask,
           cleanup: {
             seedPoint: localReg.seedPoint,
             preserveEnclosedChildren: true,
@@ -1482,6 +1552,7 @@ export default function App() {
             : 'scale-fade',
         sourceMethod: 'manual-crop',
         parentLayerId: enclosingParent?.id ?? null,
+        erasedMask: analysis.erasedMask,
         cleanup: analysis.cleanup,
       },
       layersRef.current.length * compConfig.staggerFrames
@@ -1984,6 +2055,7 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isExportLockedRef.current) return;
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       if (e.key.toLowerCase() !== 'd') return;
       const target = e.target as HTMLElement | null;
@@ -2186,6 +2258,90 @@ export default function App() {
     );
   };
 
+  const handleInpaintBackdropBehindLayer = (id: string) => {
+    const loaded = sourceCanvasRef.current;
+    const target = layersRef.current.find((l) => l.id === id);
+    if (!loaded || !target) return;
+    if (target.locked) {
+      handleLockedLayerAttempt(target.name);
+      return;
+    }
+
+    setErrorBanner(null);
+    const holeRegion = computeLayerOpaqueMaskRegion(loaded, target);
+    if (!holeRegion) {
+      setInfoBanner(`Could not compute foreground mask for "${target.name}".`);
+      return;
+    }
+
+    const existingHealed = target.parentLayerId
+      ? layersRef.current.find(
+          (l) => l.id === target.parentLayerId && Boolean(l.inpaintMask)
+        )
+      : undefined;
+
+    if (existingHealed) {
+      commitSnapshot((curr) => ({
+        ...curr,
+        layers: curr.layers.map((l) =>
+          l.id === existingHealed.id
+            ? { ...l, bbox: { ...target.bbox }, inpaintMask: holeRegion }
+            : l
+        ),
+      }));
+      setInfoBanner(
+        `Updated healed backdrop behind "${target.name}" using OpenCV Telea Fast-Marching Inpainting.`
+      );
+      return;
+    }
+
+    const insertZ = Math.max(1, target.zIndex);
+    const healedLayer = buildLayerFromSpec(
+      loaded,
+      {
+        name: `Healed Backdrop (${target.name})`,
+        category: 'shape',
+        shape: 'rectangle',
+        bbox: { ...target.bbox },
+        zIndex: insertZ,
+        preset: 'none',
+        sourceMethod: 'parent-base',
+        parentLayerId: target.parentLayerId ?? null,
+        inpaintMask: holeRegion,
+        cleanup: {
+          tolerance: 0,
+          edgeFeather: 0,
+          maskExpand: 0,
+          punchInteriorHoles: false,
+          preserveEnclosedChildren: true,
+          defringe: false,
+          preserveMultiColorObject: true,
+        },
+      },
+      0
+    );
+
+    commitSnapshot((curr) => ({
+      ...curr,
+      layers: [
+        healedLayer,
+        ...curr.layers.map((l) =>
+          l.zIndex >= insertZ
+            ? {
+                ...l,
+                zIndex: l.zIndex + 1,
+                parentLayerId: l.id === target.id ? healedLayer.id : l.parentLayerId,
+              }
+            : l
+        ),
+      ],
+    }));
+
+    setInfoBanner(
+      `Healed backdrop behind "${target.name}" using OpenCV Telea Fast-Marching Inpainting.`
+    );
+  };
+
   const handleAiRefineLayer = async (id: string) => {
     if (!aiEnabled) {
       setInfoBanner('AI Assist is Off. Toggle AI On to use AI Refine.');
@@ -2283,12 +2439,21 @@ export default function App() {
   };
 
   const handleExportVideo = async (format: VideoExportFormat = 'mp4') => {
+    if (isExportActiveRef.current) {
+      // If a paused export already exists, bring back its Studio View instead of launching a second concurrent export
+      setExportModalOpen(true);
+      return;
+    }
     const label = format.toUpperCase();
-    mp4AbortRef.current?.abort();
+    mp4AbortRef.current?.abort(new DOMException('Export cancelled by user.', 'AbortError'));
     const controller = new AbortController();
     mp4AbortRef.current = controller;
+    const pauseCtrl = createExportPauseController();
+    exportPauseRef.current = pauseCtrl;
 
+    setExportModalOpen(true);
     setIsExportingMp4(true);
+    setIsExportPaused(false);
     setMp4Progress(2);
     setMp4Phase(`Preparing ${label} frames...`);
     setExportError(null);
@@ -2296,10 +2461,13 @@ export default function App() {
     setExportDetail({
       kind: 'video',
       formatLabel: label,
+      exportFps: format === 'gif' ? Math.min(compConfig.fps, 15) : compConfig.fps,
+      paused: false,
       step: 'preparing',
       pct: 2,
-      title: 'Preparing Layer Assets',
-      detail: `Initializing ${label} export pipeline...`,
+      title: 'Preparing Layer Sprites',
+      detail: `Initializing live ${label} export studio...`,
+      milestone: `Initialized ${label} export job`,
     });
 
     try {
@@ -2316,7 +2484,9 @@ export default function App() {
           setExportDetail(detail);
         },
         signal: controller.signal,
+        pauseController: pauseCtrl,
       });
+      setExportModalOpen(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (
@@ -2330,18 +2500,44 @@ export default function App() {
         setErrorBanner(finalMsg);
         setExportError(finalMsg);
         setExportDetail(null);
+        setExportModalOpen(true);
       }
     } finally {
       if (mp4AbortRef.current === controller) {
         mp4AbortRef.current = null;
       }
+      if (exportPauseRef.current === pauseCtrl) {
+        exportPauseRef.current = null;
+      }
+      setIsExportPaused(false);
       setIsExportingMp4(false);
     }
   };
 
+  const handlePauseMp4 = () => {
+    if (!exportPauseRef.current || !isExportingMp4) return;
+    exportPauseRef.current.pause();
+    setIsExportPaused(true);
+  };
+
+  const handleResumeMp4 = () => {
+    if (!exportPauseRef.current || !isExportingMp4) return;
+    setIsExportPaused(false);
+    setExportModalOpen(true);
+    exportPauseRef.current.resume();
+  };
+
+  const handleReturnToStudioFromExport = () => {
+    if (!isExportPaused) return;
+    setExportModalOpen(false);
+  };
+
   const handleCancelMp4 = () => {
-    mp4AbortRef.current?.abort();
+    exportPauseRef.current?.cancel();
+    exportPauseRef.current = null;
+    mp4AbortRef.current?.abort(new DOMException('Export cancelled by user.', 'AbortError'));
     mp4AbortRef.current = null;
+    setIsExportPaused(false);
     setIsExportingMp4(false);
     setExportDetail(null);
   };
@@ -2465,7 +2661,12 @@ export default function App() {
   return (
     <div className="h-screen w-screen flex flex-col bg-zinc-100 dark:bg-[#090A0D] text-zinc-900 dark:text-zinc-100 overflow-hidden">
       {/* Minimalist 3-Zone Studio Top Bar */}
-      <header className="h-12 px-2.5 sm:px-4 md:px-6 border-b border-zinc-200 dark:border-white/[0.06] bg-white dark:bg-[#0B0C10] flex items-center justify-between gap-2 sm:gap-4 md:gap-8 shrink-0">
+      <header
+        inert={isExportLocked || undefined}
+        className={`h-12 px-2.5 sm:px-4 md:px-6 border-b border-zinc-200 dark:border-white/[0.06] bg-white dark:bg-[#0B0C10] flex items-center justify-between gap-2 sm:gap-4 md:gap-8 shrink-0 transition-opacity ${
+          isExportLocked ? 'opacity-60 pointer-events-none select-none' : ''
+        }`}
+      >
         <a
           href="/"
           className="font-display text-sm sm:text-base font-bold tracking-tight text-zinc-900 dark:text-white whitespace-nowrap shrink-0"
@@ -2547,6 +2748,49 @@ export default function App() {
         </div>
       </header>
 
+      {isExportingMp4 && isExportPaused && !exportModalOpen && (
+        <div
+          role="status"
+          data-testid="paused-export-banner"
+          className="px-4 py-2 bg-amber-50 dark:bg-amber-950/45 border-b border-amber-200 dark:border-amber-500/30 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-100 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Pause className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="font-medium truncate">
+              {exportDetail?.formatLabel ?? 'Video'} export paused at{' '}
+              <span className="font-mono tabular-nums">{Math.round(mp4Progress)}%</span>
+              {exportDetail?.frameCurrent !== undefined && exportDetail?.frameTotal !== undefined
+                ? ` · Frame ${exportDetail.frameCurrent}/${exportDetail.frameTotal}`
+                : ''}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleResumeMp4}
+              className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors cursor-pointer"
+            >
+              <Play className="w-3 h-3" />
+              <span>Resume Export</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setExportModalOpen(true)}
+              className="px-2.5 py-1 rounded-md border border-amber-300 dark:border-amber-500/40 bg-white/70 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] font-medium transition-colors cursor-pointer"
+            >
+              Open Export View
+            </button>
+            <button
+              type="button"
+              onClick={handleCancelMp4}
+              className="px-2.5 py-1 rounded-md text-rose-700 hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-rose-950/60 font-medium transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Non-blocking Error & Info Banners */}
       {errorBanner && (
         <div className="px-4 py-2 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-500/25 flex items-center justify-between gap-4 text-xs text-rose-800 dark:text-rose-200 shrink-0">
@@ -2586,7 +2830,12 @@ export default function App() {
       )}
 
       {/* Main 3-Pane Studio */}
-      <main className="flex-1 min-h-0 flex overflow-hidden relative">
+      <main
+        inert={isExportLocked || undefined}
+        className={`flex-1 min-h-0 flex overflow-hidden relative transition-opacity ${
+          isExportLocked ? 'opacity-60 pointer-events-none select-none' : ''
+        }`}
+      >
         {(leftSidebarOpen || rightSidebarOpen) && (
           <div
             aria-hidden="true"
@@ -2801,6 +3050,7 @@ export default function App() {
             onAiRefineLayer={(id) => void handleAiRefineLayer(id)}
             onStopAi={handleStopAi}
             onDownloadLayerPng={(layer) => handleDownloadLayerPng(layer)}
+            onInpaintBackdrop={handleInpaintBackdropBehindLayer}
             isRefining={isRefining}
             refinementNote={refinementNote}
           />
@@ -2809,9 +3059,13 @@ export default function App() {
 
       <ExportModal
         isOpen={exportModalOpen}
-        onClose={() => setExportModalOpen(false)}
+        onClose={() => {
+          setExportDetail(null);
+          setExportModalOpen(false);
+        }}
         layers={layers}
         config={compConfig}
+        projectName={sourceAsset?.name ?? 'layer-motion-project'}
         onDownloadSingle={(layer, index) => handleDownloadLayerPng(layer, index)}
         onDownloadZipBundle={(onDetail) =>
           exportRemotionZipBundle(
@@ -2823,12 +3077,18 @@ export default function App() {
         }
         onDownloadVideo={(format) => handleExportVideo(format)}
         onCancelMp4={handleCancelMp4}
+        onPauseMp4={handlePauseMp4}
+        onResumeMp4={handleResumeMp4}
+        onReturnToStudio={handleReturnToStudioFromExport}
         isExportingMp4={isExportingMp4}
+        isExportPaused={isExportPaused}
         mp4Progress={mp4Progress}
         mp4Phase={mp4Phase}
         exportDetail={exportDetail}
         exportError={exportError}
         onDismissExportError={() => setExportError(null)}
+        onClearExportDetail={() => setExportDetail(null)}
+        onZipStateChange={setIsZippingExport}
       />
     </div>
   );

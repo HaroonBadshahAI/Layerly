@@ -2,9 +2,14 @@ import type {
   CleanupOptions,
   ExtractedLayer,
   LayerCategory,
+  LayerMaskRegion,
   PixelBox,
   ShapeGeometry,
 } from '../types/layers';
+import {
+  applyOpenCvGuidedAlphaMatte,
+  runOpenCvGrabCutMask,
+} from './openCvEngine';
 
 export function computeBoxIoU(a: PixelBox, b: PixelBox): number {
   const x1 = Math.max(a.x, b.x);
@@ -73,6 +78,8 @@ export interface DetectedRegion {
   seedPoint?: { x: number; y: number };
   bgColor: [number, number, number];
   isMultiColorObject?: boolean;
+  label?: string;
+  erasedMask?: LayerMaskRegion;
   childCandidate?: DetectedRegion;
 }
 
@@ -753,8 +760,41 @@ export function applyTransparentCleanup(
     }
   }
 
+  if (options.openCvGrabCut && total >= 16) {
+    const initMask = new Uint8Array(total);
+    let fgCount = 0;
+    for (let i = 0; i < total; i++) {
+      if (out[i * 4 + 3] >= 16) {
+        initMask[i] = 1;
+        fgCount++;
+      }
+    }
+    const grabMask = runOpenCvGrabCutMask(
+      sourceData,
+      width,
+      height,
+      fgCount > 0 && fgCount < total ? initMask : undefined,
+      2
+    );
+    let grabKept = 0;
+    for (let i = 0; i < total; i++) {
+      if (grabMask[i] === 1 && out[i * 4 + 3] >= 16) grabKept++;
+    }
+    // Apply GrabCut refinement if it preserves a valid foreground core
+    if (grabKept >= Math.max(8, Math.floor(total * 0.02))) {
+      for (let i = 0; i < total; i++) {
+        if (grabMask[i] === 0) {
+          out[i * 4 + 3] = 0;
+        }
+      }
+    }
+  }
+
   if (options.edgeFeather > 0) {
     featherAlphaMask(out, width, height, options.edgeFeather);
+  }
+  if (options.openCvAdaptiveMatte) {
+    applyOpenCvGuidedAlphaMatte(out, width, height);
   }
   if (options.defringe) {
     defringeEdges(out, width, height, bg);
@@ -929,6 +969,12 @@ interface LeafRegionStats {
   sumB: number;
 }
 
+export interface RagMergedGroup extends LeafRegionStats {
+  isMultiColor: boolean;
+  isWordLine?: boolean;
+  leafIds: number[];
+}
+
 export interface RagSegmentationResult {
   workW: number;
   workH: number;
@@ -939,7 +985,9 @@ export interface RagSegmentationResult {
   leafMap: Int32Array;
   leafStats: LeafRegionStats[];
   mergedRootOfLeaf: Int32Array;
-  mergedObjects: Map<number, LeafRegionStats & { isMultiColor: boolean; leafIds: number[] }>;
+  mergedObjects: Map<number, RagMergedGroup>;
+  enclosesChild: Uint8Array;
+  isStackedCard: Uint8Array;
 }
 
 export function runObjectRagSegmentation(
@@ -1159,11 +1207,16 @@ export function runObjectRagSegmentation(
       for (let i = 0; i < 4; i++) {
         const nPos = neighbors[i];
         if (nPos < 0 || bgMask[nPos] === 1 || leafMap[nPos] !== -1) continue;
-        if (respectEdgeBarrier && edgeMag[nPos] >= EDGE_BARRIER) continue;
         const nIdx = nPos * 4;
         const nr = workData[nIdx];
         const ng = workData[nIdx + 1];
         const nb = workData[nIdx + 2];
+        const nSat = Math.max(nr, ng, nb) - Math.min(nr, ng, nb);
+        const sameVividColor =
+          nSat >= 95 &&
+          colorDistanceSq(nr, ng, nb, sr, sg, sb) <= 12 * 12 * 3 &&
+          colorDistanceSq(nr, ng, nb, curR, curG, curB) <= 8 * 8 * 3;
+        if (respectEdgeBarrier && edgeMag[nPos] >= EDGE_BARRIER && !sameVividColor) continue;
         if (
           colorDistanceSq(nr, ng, nb, sr, sg, sb) <= leafTolSq &&
           colorDistanceSq(nr, ng, nb, curR, curG, curB) <= stepTolSq
@@ -1194,7 +1247,23 @@ export function runObjectRagSegmentation(
     for (let x = 0; x < workW; x++) {
       const startPos = y * workW + x;
       if (bgMask[startPos] === 1 || leafMap[startPos] !== -1) continue;
-      if (edgeMag[startPos] >= EDGE_BARRIER) continue;
+      if (edgeMag[startPos] >= EDGE_BARRIER) {
+        const sIdx = startPos * 4;
+        const sr = workData[sIdx];
+        const sg = workData[sIdx + 1];
+        const sb = workData[sIdx + 2];
+        const sSat = Math.max(sr, sg, sb) - Math.min(sr, sg, sb);
+        if (sSat < 95 || x === 0 || x === workW - 1 || y === 0 || y === workH - 1) continue;
+        // Require a locally homogeneous 2D core (at least 1 horizontal and 1 vertical neighbor within 8 RGB units)
+        // so 1px anti-aliased transition edges never seed their own superpixels
+        const hMatch =
+          colorDistanceSq(sr, sg, sb, workData[(startPos - 1) * 4], workData[(startPos - 1) * 4 + 1], workData[(startPos - 1) * 4 + 2]) <= 8 * 8 * 3 ||
+          colorDistanceSq(sr, sg, sb, workData[(startPos + 1) * 4], workData[(startPos + 1) * 4 + 1], workData[(startPos + 1) * 4 + 2]) <= 8 * 8 * 3;
+        const vMatch =
+          colorDistanceSq(sr, sg, sb, workData[(startPos - workW) * 4], workData[(startPos - workW) * 4 + 1], workData[(startPos - workW) * 4 + 2]) <= 8 * 8 * 3 ||
+          colorDistanceSq(sr, sg, sb, workData[(startPos + workW) * 4], workData[(startPos + workW) * 4 + 1], workData[(startPos + workW) * 4 + 2]) <= 8 * 8 * 3;
+        if (!hMatch || !vMatch) continue;
+      }
       growLeafFrom(startPos, true);
     }
   }
@@ -1400,8 +1469,11 @@ export function runObjectRagSegmentation(
     if (boxOverlapFraction(inner, outer) < 0.78) return false;
     // Strictly interior to the card (does not touch outer canvas background)
     if (ip.bgContactRatio > 0.12) return false;
+    // A text/glyph label spanning most of the height of a single pill/banner (e.g. "Stitch" inside yellow banner)
+    // belongs with its pill/banner rather than acting as an enclosed child card
+    if (ip.bh >= op.bh * 0.58 && outer.area < workTotal * 0.12) return false;
     // Recognizable geometric UI control (button, pill, card, progress bar, badge, icon)
-    return ip.fillRatio >= 0.52 || ip.circularity >= 0.54 || ip.bw >= op.bw * 0.14;
+    return ip.fillRatio >= 0.52 || ip.circularity >= 0.54;
   };
 
   // Build adjacency list per leaf
@@ -1417,11 +1489,13 @@ export function runObjectRagSegmentation(
   const containerCardMinArea = Math.max(110, Math.round(workTotal * 0.065));
   const uiChildMinArea = Math.max(16, Math.round(workTotal * 0.0025));
   const containerChildMinArea = Math.max(24, Math.round(workTotal * 0.01));
+  const stackedCardMinArea = Math.max(20, Math.round(workTotal * 0.0035));
 
   // Track which leaf regions are geometric UI Container Cards enclosing substantial UI children (Barrier 3)
   // vs smaller enclosed UI controls/bars/icons protected from merging into parent (Barrier 2).
   const enclosesChild = new Uint8Array(numLeaves);
   const isProtectedChild = new Uint8Array(numLeaves);
+  const isStackedCard = new Uint8Array(numLeaves);
 
   const evaluateContainerCards = (
     items: Array<{ rootId: number; stats: LeafRegionStats; leafIds: number[] }>
@@ -1458,22 +1532,156 @@ export function runObjectRagSegmentation(
     }
   };
 
+  // Detect stacked backing cards that hug or overlap a flagged Container Card (e.g. tilted gray/orange
+  // backing cards behind a hero flight card) so they stay distinct from overlapping illustrations above them.
+  const evaluateStackedBackingCards = () => {
+    const activeRoots = new Set<number>();
+    for (let i = 0; i < numLeaves; i++) activeRoots.add(find(i));
+
+    const containerRoots: number[] = [];
+    for (const r of activeRoots) {
+      if (groupStats[r].leafIds.some((lid) => enclosesChild[lid] === 1)) {
+        containerRoots.push(r);
+      }
+    }
+    if (containerRoots.length === 0) return;
+
+    const sharedWithContainer = new Map<number, number>();
+    for (const e of edges) {
+      const ra = find(e.a);
+      const rb = find(e.b);
+      if (ra === rb) continue;
+      const aIsCont = groupStats[ra].leafIds.some((lid) => enclosesChild[lid] === 1);
+      const bIsCont = groupStats[rb].leafIds.some((lid) => enclosesChild[lid] === 1);
+      if (aIsCont && !bIsCont) {
+        sharedWithContainer.set(rb, (sharedWithContainer.get(rb) ?? 0) + e.shared);
+      } else if (bIsCont && !aIsCont) {
+        sharedWithContainer.set(ra, (sharedWithContainer.get(ra) ?? 0) + e.shared);
+      }
+    }
+
+    for (const r of activeRoots) {
+      const g = groupStats[r];
+      const isCont = g.leafIds.some((lid) => enclosesChild[lid] === 1);
+      if (isCont || g.area < stackedCardMinArea || g.area > workTotal * 0.14) continue;
+      const strictlyInsideContainer = containerRoots.some((cr) => {
+        const c = groupStats[cr];
+        return (
+          g.minX >= c.minX - 2 &&
+          g.maxX <= c.maxX + 2 &&
+          g.minY >= c.minY - 2 &&
+          g.maxY <= c.maxY + 2
+        );
+      });
+      if (strictlyInsideContainer) continue;
+
+      const nonBgPerim = Math.max(1, g.perimeter - g.bgContact);
+      const sharedCont = sharedWithContainer.get(r) ?? 0;
+      let overlapsContainer = false;
+      let isBottomBackingTab = false;
+      for (const cr of containerRoots) {
+        const c = groupStats[cr];
+        const ch = Math.max(1, c.maxY - c.minY + 1);
+        if (boxOverlapFraction(g, c) >= 0.38 && g.maxY >= c.minY + ch * 0.25) {
+          overlapsContainer = true;
+          break;
+        }
+        if (g.minY >= c.maxY - 12 && sharedCont / nonBgPerim >= 0.14) {
+          isBottomBackingTab = true;
+        }
+      }
+      if (overlapsContainer || isBottomBackingTab) {
+        for (const lid of g.leafIds) isStackedCard[lid] = 1;
+      }
+    }
+
+    // Second hop: detect secondary backing tabs/cards tucked behind an already-flagged stacked backing card
+    // (e.g. Left Orange Backing Card tucked behind the Gray Tilted Backing Card)
+    const stackedRoots: number[] = [];
+    for (const r of activeRoots) {
+      if (groupStats[r].leafIds.some((lid) => isStackedCard[lid] === 1)) {
+        stackedRoots.push(r);
+      }
+    }
+    if (stackedRoots.length === 0) return;
+
+    const sharedWithStacked = new Map<number, number>();
+    for (const e of edges) {
+      const ra = find(e.a);
+      const rb = find(e.b);
+      if (ra === rb) continue;
+      const aIsSt = groupStats[ra].leafIds.some((lid) => isStackedCard[lid] === 1);
+      const bIsSt = groupStats[rb].leafIds.some((lid) => isStackedCard[lid] === 1);
+      if (aIsSt && !bIsSt) {
+        sharedWithStacked.set(rb, (sharedWithStacked.get(rb) ?? 0) + e.shared);
+      } else if (bIsSt && !aIsSt) {
+        sharedWithStacked.set(ra, (sharedWithStacked.get(ra) ?? 0) + e.shared);
+      }
+    }
+
+    for (const r of activeRoots) {
+      const g = groupStats[r];
+      const isAlreadyFlagged = g.leafIds.some(
+        (lid) => enclosesChild[lid] === 1 || isStackedCard[lid] === 1
+      );
+      if (isAlreadyFlagged || g.area < stackedCardMinArea || g.area > workTotal * 0.08) continue;
+      const strictlyInsideContainer = containerRoots.some((cr) => {
+        const c = groupStats[cr];
+        return (
+          g.minX >= c.minX - 2 &&
+          g.maxX <= c.maxX + 2 &&
+          g.minY >= c.minY - 2 &&
+          g.maxY <= c.maxY + 2
+        );
+      });
+      if (strictlyInsideContainer) continue;
+      const gp = computeGroupProps(g);
+      if (gp.fillRatio < 0.38) continue;
+      const nonBgPerim = Math.max(1, g.perimeter - g.bgContact);
+      const sharedSt = sharedWithStacked.get(r) ?? 0;
+      let overlapsStacked = false;
+      for (const sr of stackedRoots) {
+        if (boxOverlapFraction(g, groupStats[sr]) >= 0.45 && g.minY >= groupStats[sr].minY - 4) {
+          overlapsStacked = true;
+          break;
+        }
+      }
+      if (sharedSt / nonBgPerim >= 0.25 && overlapsStacked) {
+        for (const lid of g.leafIds) isStackedCard[lid] = 1;
+      }
+    }
+  };
+
   evaluateContainerCards(
     leafStats.map((s) => ({ rootId: s.id, stats: s, leafIds: [s.id] }))
   );
 
-  // Pass 1: Absorb tiny specks / text strokes / internal highlights into strongest touching neighbor
-  // (Protected enclosed UI children are never absorbed into parent cards)
+  // Pass 1: Absorb tiny specks and non-protected interior glyph cutouts (bgContact === 0)
+  // into their strongest touching neighbor (Protected enclosed UI children are never absorbed)
   const speckThreshold = Math.max(8, Math.round(workTotal * 0.0018));
+  const interiorGlyphThreshold = Math.max(24, Math.round(workTotal * 0.018));
+  const isAbsorbableInPass1 = (lid: number) => {
+    if (isProtectedChild[lid] !== 0) return false;
+    const s = leafStats[lid];
+    if (s.area <= speckThreshold) return true;
+    if (s.bgContact === 0 && s.area <= interiorGlyphThreshold) {
+      const bw = s.maxX - s.minX + 1;
+      const bh = s.maxY - s.minY + 1;
+      const fill = s.area / Math.max(1, bw * bh);
+      // Hollow interior text/glyphs (e.g. "Stitch", "FREE") have fill < 0.72, whereas solid UI pills have high fill
+      if (fill < 0.72) return true;
+    }
+    return false;
+  };
   const bestNeighborForTiny = new Map<number, { neighbor: number; shared: number }>();
   for (const e of edges) {
-    if (leafStats[e.a].area <= speckThreshold && isProtectedChild[e.a] === 0) {
+    if (isAbsorbableInPass1(e.a)) {
       const prev = bestNeighborForTiny.get(e.a);
       if (!prev || e.shared > prev.shared) {
         bestNeighborForTiny.set(e.a, { neighbor: e.b, shared: e.shared });
       }
     }
-    if (leafStats[e.b].area <= speckThreshold && isProtectedChild[e.b] === 0) {
+    if (isAbsorbableInPass1(e.b)) {
       const prev = bestNeighborForTiny.get(e.b);
       if (!prev || e.shared > prev.shared) {
         bestNeighborForTiny.set(e.b, { neighbor: e.a, shared: e.shared });
@@ -1488,7 +1696,7 @@ export function runObjectRagSegmentation(
     }
   }
 
-  // Re-evaluate enclosesChild on post-Pass-1 groups so cards with absorbed labels are accurately flagged
+  // Re-evaluate enclosesChild & stacked backing cards on post-Pass-1 groups BEFORE dissolving outlines
   const postPass1Roots = new Set<number>();
   for (let i = 0; i < numLeaves; i++) postPass1Roots.add(find(i));
   evaluateContainerCards(
@@ -1498,6 +1706,7 @@ export function runObjectRagSegmentation(
       leafIds: groupStats[r].leafIds,
     }))
   );
+  evaluateStackedBackingCards();
 
   // Pass 1b: Dissolve thin dark outlines / strokes into their single strongest non-protected neighbor.
   // Each outline leaf is mapped once so outlines never bridge two distinct adjacent objects!
@@ -1514,10 +1723,10 @@ export function runObjectRagSegmentation(
     const rb = find(e.b);
     if (ra === rb) continue;
     const aProtected = groupStats[ra].leafIds.some(
-      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1
+      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1 || isStackedCard[lid] === 1
     );
     const bProtected = groupStats[rb].leafIds.some(
-      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1
+      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1 || isStackedCard[lid] === 1
     );
     if (aProtected || bProtected) continue;
 
@@ -1542,31 +1751,50 @@ export function runObjectRagSegmentation(
     }
   }
 
-  // Detect stacked backing cards that hug a flagged Container Card (e.g. layered tilted cards behind a hero card)
-  // so they stay distinct from overlapping illustrations/objects above them (Barrier 5).
-  const isStackedCard = new Uint8Array(numLeaves);
-  const sharedWithContainer = new Map<number, number>();
+  // Pass 1c: Unite touching fragments of the same vivid colored badge/banner or smooth vivid gradient
+  // (e.g. Red "FREE" badge segments, Yellow "Stitch" banner segments, or multi-band orange corner wave)
+  // before Pass 2 evaluates cross-color merges, so each badge/wave has its full bounding box & area in Pass 2!
   for (const e of edges) {
     const ra = find(e.a);
     const rb = find(e.b);
     if (ra === rb) continue;
-    const aIsCont = groupStats[ra].leafIds.some((lid) => enclosesChild[lid] === 1);
-    const bIsCont = groupStats[rb].leafIds.some((lid) => enclosesChild[lid] === 1);
-    if (aIsCont && !bIsCont) {
-      sharedWithContainer.set(rb, (sharedWithContainer.get(rb) ?? 0) + e.shared);
-    } else if (bIsCont && !aIsCont) {
-      sharedWithContainer.set(ra, (sharedWithContainer.get(ra) ?? 0) + e.shared);
+    const aProt = groupStats[ra].leafIds.some(
+      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1 || isStackedCard[lid] === 1
+    );
+    const bProt = groupStats[rb].leafIds.some(
+      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1 || isStackedCard[lid] === 1
+    );
+    if (aProt || bProt) continue;
+    const lea = leafStats[e.a];
+    const leb = leafStats[e.b];
+    const eaR = lea.sumR / Math.max(1, lea.area);
+    const eaG = lea.sumG / Math.max(1, lea.area);
+    const eaB = lea.sumB / Math.max(1, lea.area);
+    const ebR = leb.sumR / Math.max(1, leb.area);
+    const ebG = leb.sumG / Math.max(1, leb.area);
+    const ebB = leb.sumB / Math.max(1, leb.area);
+    const eaSat = Math.max(eaR, eaG, eaB) - Math.min(eaR, eaG, eaB);
+    const ebSat = Math.max(ebR, ebG, ebB) - Math.min(ebR, ebG, ebB);
+    const leafDelta = Math.sqrt(colorDistanceSq(eaR, eaG, eaB, ebR, ebG, ebB));
+
+    const la = leafStats[ra];
+    const lb = leafStats[rb];
+    const aMeanR = la.sumR / Math.max(1, la.area);
+    const aMeanG = la.sumG / Math.max(1, la.area);
+    const aMeanB = la.sumB / Math.max(1, la.area);
+    const bMeanR = lb.sumR / Math.max(1, lb.area);
+    const bMeanG = lb.sumG / Math.max(1, lb.area);
+    const bMeanB = lb.sumB / Math.max(1, lb.area);
+    const rootDelta = Math.sqrt(
+      colorDistanceSq(aMeanR, aMeanG, aMeanB, bMeanR, bMeanG, bMeanB)
+    );
+    if (eaSat >= 65 && ebSat >= 65 && leafDelta <= 32 && rootDelta <= 75) {
+      unionGroups(ra, rb);
     }
   }
-  for (const [rootId, sharedCont] of sharedWithContainer.entries()) {
-    const g = groupStats[rootId];
-    const isProt = g.leafIds.some((lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1);
-    if (isProt || g.area < containerChildMinArea) continue;
-    const nonBgPerim = Math.max(1, g.perimeter - g.bgContact);
-    if (sharedCont / nonBgPerim >= 0.28) {
-      for (const lid of g.leafIds) isStackedCard[lid] = 1;
-    }
-  }
+
+  // Re-evaluate stacked backing cards after Pass 1b/1c as well
+  evaluateStackedBackingCards();
 
   // Pass 2: Merge multi-color parts of unified objects while protecting UI cards & enclosed UI pills/bars.
   // Run Pass 2a on leaf edges, then Pass 2b on summed group-to-group edges so multi-leaf boundaries
@@ -1581,6 +1809,22 @@ export function runObjectRagSegmentation(
       const gb = groupStats[rb];
       const pa = computeGroupProps(ga);
       const pb = computeGroupProps(gb);
+      const la = leafStats[ra];
+      const lb = leafStats[rb];
+      const rootColorDelta = Math.sqrt(
+        colorDistanceSq(
+          la.sumR / Math.max(1, la.area),
+          la.sumG / Math.max(1, la.area),
+          la.sumB / Math.max(1, la.area),
+          lb.sumR / Math.max(1, lb.area),
+          lb.sumG / Math.max(1, lb.area),
+          lb.sumB / Math.max(1, lb.area)
+        )
+      );
+      const colorDelta = Math.max(
+        Math.sqrt(colorDistanceSq(pa.meanR, pa.meanG, pa.meanB, pb.meanR, pb.meanG, pb.meanB)),
+        rootColorDelta
+      );
 
       const aBoxPerim = 2 * (pa.bw + pa.bh);
       const bBoxPerim = 2 * (pb.bw + pb.bh);
@@ -1641,9 +1885,17 @@ export function runObjectRagSegmentation(
       const yInter = Math.max(0, Math.min(ga.maxY, gb.maxY) - Math.max(ga.minY, gb.minY) + 1);
       const xSpanRatio = xInter / Math.max(1, Math.min(pa.bw, pb.bw));
       const ySpanRatio = yInter / Math.max(1, Math.min(pa.bh, pb.bh));
-      const sizableLimit = xSpanRatio >= 0.8 ? 0.07 : 0.14;
-      const nonTinyLimit = xSpanRatio >= 0.8 ? 0.07 : 0.12;
-      if (bothHuge && overlapFrac < 0.26 && xSpanRatio < 0.38 && contactRatio < 0.22) {
+      const bothNearBottom = ga.maxY >= workH * 0.82 && gb.maxY >= workH * 0.82;
+      const spanRatio = bothNearBottom ? xSpanRatio : Math.max(xSpanRatio, ySpanRatio);
+      const sizableLimit = spanRatio >= 0.8 ? 0.07 : 0.14;
+      const nonTinyLimit = spanRatio >= 0.8 ? 0.07 : 0.12;
+      if (
+        bothHuge &&
+        overlapFrac < 0.26 &&
+        xSpanRatio < 0.38 &&
+        (bothNearBottom || ySpanRatio < 0.85) &&
+        contactRatio < 0.22
+      ) {
         continue;
       }
       if (bothSizable && contactRatio < sizableLimit && overlapFrac < 0.28) {
@@ -1658,6 +1910,41 @@ export function runObjectRagSegmentation(
         e.shared < 7 &&
         contactRatio < 0.05
       ) {
+        continue;
+      }
+
+      // Barrier 4b: Corner-Overlapping Contrasting UI Badge / Banner Barrier
+      // Prevents a contrasting badge pinned to the corner of a banner (e.g. Red "FREE" badge on Yellow "Stitch" banner)
+      // from merging into the banner across a corner overlap (note: e.shared is 2-sided in edgeMap).
+      const aRootR = la.sumR / Math.max(1, la.area);
+      const aRootG = la.sumG / Math.max(1, la.area);
+      const aRootB = la.sumB / Math.max(1, la.area);
+      const bRootR = lb.sumR / Math.max(1, lb.area);
+      const bRootG = lb.sumG / Math.max(1, lb.area);
+      const bRootB = lb.sumB / Math.max(1, lb.area);
+      const aRootSat = Math.max(aRootR, aRootG, aRootB) - Math.min(aRootR, aRootG, aRootB);
+      const bRootSat = Math.max(bRootR, bRootG, bRootB) - Math.min(bRootR, bRootG, bRootB);
+      const bothVividOrHorizBadges =
+        (aRootSat >= 75 && bRootSat >= 75) || (pa.bw >= pa.bh * 1.25 && pb.bw >= pb.bh * 1.25);
+      const badgeContactLimit = overlapFrac < 0.4 && bothVividOrHorizBadges ? 0.56 : 0.32;
+      if (
+        bothNonTiny &&
+        pa.fillRatio >= 0.44 &&
+        pb.fillRatio >= 0.44 &&
+        overlapFrac < 0.88 &&
+        contactRatio < badgeContactLimit &&
+        colorDelta >= 110
+      ) {
+        continue;
+      }
+
+      // Bottom-edge horizontal table/shelf strip guard: keep thin bottom-border table strips separate
+      // from taller objects (person/laptop) resting on top of them
+      const aIsBottomStrip =
+        ga.maxY >= workH - 2 && pa.aspect >= 3.5 && pa.bh <= workH * 0.1 && ga.area >= Math.max(24, workTotal * 0.0005);
+      const bIsBottomStrip =
+        gb.maxY >= workH - 2 && pb.aspect >= 3.5 && pb.bh <= workH * 0.1 && gb.area >= Math.max(24, workTotal * 0.0005);
+      if ((aIsBottomStrip && pb.bh > workH * 0.12) || (bIsBottomStrip && pa.bh > workH * 0.12)) {
         continue;
       }
 
@@ -1678,7 +1965,9 @@ export function runObjectRagSegmentation(
           const extendsHoriz = dxGrow >= minGrowW && dxGrow >= dyGrow;
           const extendsVert = dyGrow >= minGrowH && dyGrow > dxGrow;
           const stackedPortraitMerge =
-            extendsVert && xSpanRatio >= 0.55 && e.shared >= Math.min(pa.bw, pb.bw) * 0.35;
+            extendsVert &&
+            xSpanRatio >= 0.55 &&
+            e.shared >= Math.min(pa.bw, pb.bw) * 0.35;
 
           if (!stackedPortraitMerge) {
             // Elongated thin strip/shelf grazing at a short end must never bridge two objects
@@ -1696,26 +1985,27 @@ export function runObjectRagSegmentation(
         }
       }
 
-      // Separate canvas-corner uniform backdrop shapes (e.g. decorative corner wave behind a device/laptop)
-      if (bothSizable && overlapFrac < 0.28 && xSpanRatio < 0.55) {
-        const touchesCorner = (s: LeafRegionStats) =>
-          (s.minX === 0 || s.maxX === workW - 1) && (s.minY === 0 || s.maxY === workH - 1);
-        const aCornerUniform = !ga.isMultiColor && touchesCorner(ga);
-        const bCornerUniform = !gb.isMultiColor && touchesCorner(gb);
-        if ((aCornerUniform || bCornerUniform) && contactRatio < 0.28) {
-          const colorDelta = Math.sqrt(
-            colorDistanceSq(pa.meanR, pa.meanG, pa.meanB, pb.meanR, pb.meanG, pb.meanB)
-          );
-          if (colorDelta >= 85) {
-            continue;
-          }
+      // Separate canvas-corner / side-border decorative backdrop shapes (e.g. gradient orange corner wave behind a laptop)
+      if (bothNonTiny) {
+        const touchesCornerZone = (s: LeafRegionStats) =>
+          (s.minX === 0 || s.maxX === workW - 1) && (s.minY <= 8 || s.maxY >= workH - 12);
+        const aCorner = touchesCornerZone(ga);
+        const bCorner = touchesCornerZone(gb);
+        const cornerContactLimit = xSpanRatio < 0.35 ? 0.48 : 0.25;
+        if (
+          (aCorner || bCorner) &&
+          contactRatio < cornerContactLimit &&
+          colorDelta >= 85 &&
+          (overlapFrac < 0.28 || colorDelta >= 120)
+        ) {
+          continue;
         }
       }
 
       // Barrier 5: Stacked backing cards hugging a container card stay separate from adjacent cards & illustrations
       const aStacked = ga.leafIds.some((lid) => isStackedCard[lid] === 1);
       const bStacked = gb.leafIds.some((lid) => isStackedCard[lid] === 1);
-      if ((aStacked || bStacked) && ga.area >= containerChildMinArea && gb.area >= containerChildMinArea) {
+      if ((aStacked || bStacked) && ga.area >= stackedCardMinArea && gb.area >= stackedCardMinArea) {
         continue;
       }
 
@@ -1755,8 +2045,60 @@ export function runObjectRagSegmentation(
   groupEdges.sort((e1, e2) => e2.shared - e1.shared);
   runMergePass(groupEdges);
 
+  // Pass 3: Horizontal Typography / Word-Line Grouping
+  // Unites adjacent same-baseline glyph/word fragments floating on the canvas background
+  // (e.g. "G" + "oo" + "gle" -> "Google", "Build" + "UI" -> "Build UI") without merging solid UI pills/cards.
+  const wordRootsSet = new Set<number>();
+  for (let i = 0; i < numLeaves; i++) wordRootsSet.add(find(i));
+  const wordCandidates = Array.from(wordRootsSet).filter((r) => {
+    const g = groupStats[r];
+    if (g.area < Math.max(12, Math.round(workTotal * 0.0012)) || g.area > workTotal * 0.022) {
+      return false;
+    }
+    const isProt = g.leafIds.some(
+      (lid) => enclosesChild[lid] === 1 || isProtectedChild[lid] === 1 || isStackedCard[lid] === 1
+    );
+    if (isProt) return false;
+    const p = computeGroupProps(g);
+    // Hollow glyph/word silhouettes sitting on exterior canvas background
+    return (
+      p.fillRatio < 0.78 &&
+      p.bgContactRatio >= 0.12 &&
+      p.bh >= 8 &&
+      p.bh <= workH * 0.20
+    );
+  });
+
+  wordCandidates.sort((a, b) => groupStats[a].minX - groupStats[b].minX);
+  for (let i = 0; i < wordCandidates.length; i++) {
+    for (let j = i + 1; j < wordCandidates.length; j++) {
+      const ra = find(wordCandidates[i]);
+      const rb = find(wordCandidates[j]);
+      if (ra === rb) continue;
+      const ga = groupStats[ra];
+      const gb = groupStats[rb];
+      const pa = computeGroupProps(ga);
+      const pb = computeGroupProps(gb);
+      if (pa.fillRatio >= 0.78 || pb.fillRatio >= 0.78) continue;
+
+      const yOverlap = Math.max(0, Math.min(ga.maxY, gb.maxY) - Math.max(ga.minY, gb.minY) + 1);
+      const minH = Math.max(1, Math.min(pa.bh, pb.bh));
+      const maxH = Math.max(pa.bh, pb.bh);
+      if (yOverlap / minH < 0.65 || maxH / minH > 1.85) continue;
+
+      const left = ga.minX <= gb.minX ? ga : gb;
+      const right = left === ga ? gb : ga;
+      const dxGap = right.minX - left.maxX - 1;
+      const maxGap = Math.max(8, Math.round(minH * 0.45));
+      if (dxGap >= -2 && dxGap <= maxGap) {
+        const merged = unionGroups(ra, rb);
+        (groupStats[merged] as RagMergedGroup).isWordLine = true;
+      }
+    }
+  }
+
   const mergedRootOfLeaf = new Int32Array(numLeaves);
-  const mergedObjects = new Map<number, LeafRegionStats & { isMultiColor: boolean; leafIds: number[] }>();
+  const mergedObjects = new Map<number, RagMergedGroup>();
   for (let i = 0; i < numLeaves; i++) {
     const r = find(i);
     mergedRootOfLeaf[i] = r;
@@ -1776,7 +2118,351 @@ export function runObjectRagSegmentation(
     leafStats,
     mergedRootOfLeaf,
     mergedObjects,
+    enclosesChild,
+    isStackedCard,
   };
+}
+
+function encodeSubMaskToLayerMaskRegion(
+  subMask: Uint8Array,
+  bbox: PixelBox
+): LayerMaskRegion | undefined {
+  const w = Math.max(0, Math.round(bbox.width));
+  const h = Math.max(0, Math.round(bbox.height));
+  if (w === 0 || h === 0 || subMask.length < w * h) return undefined;
+
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (subMask[row + x]) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) return undefined;
+
+  const tw = maxX - minX + 1;
+  const th = maxY - minY + 1;
+  const rle: number[] = [];
+  let expected = 0;
+  let run = 0;
+  for (let y = 0; y < th; y++) {
+    const srcRow = (minY + y) * w + minX;
+    for (let x = 0; x < tw; x++) {
+      const val = subMask[srcRow + x] ? 1 : 0;
+      if (val === expected) {
+        run++;
+      } else {
+        rle.push(run);
+        expected = val;
+        run = 1;
+      }
+    }
+  }
+  rle.push(run);
+
+  return {
+    bbox: {
+      x: Math.round(bbox.x) + minX,
+      y: Math.round(bbox.y) + minY,
+      width: tw,
+      height: th,
+    },
+    rle,
+  };
+}
+
+function boxOverlapRatioStats(inner: LeafRegionStats, outer: LeafRegionStats): number {
+  const x1 = Math.max(inner.minX, outer.minX);
+  const y1 = Math.max(inner.minY, outer.minY);
+  const x2 = Math.min(inner.maxX + 1, outer.maxX + 1);
+  const y2 = Math.min(inner.maxY + 1, outer.maxY + 1);
+  if (x2 <= x1 || y2 <= y1) return 0;
+  const inter = (x2 - x1) * (y2 - y1);
+  const innerBox = Math.max(1, (inner.maxX - inner.minX + 1) * (inner.maxY - inner.minY + 1));
+  return inter / innerBox;
+}
+
+function buildExternalIntruderMaskRegion(
+  rag: RagSegmentationResult,
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  rootId: number,
+  grp: RagMergedGroup,
+  leafSet: Set<number>,
+  bbox: PixelBox
+): LayerMaskRegion | undefined {
+  // Identify which leaves belong to external/sibling RAG objects that intrude into `bbox`
+  // (excluding enclosing parent containers and strictly enclosed non-background interior details).
+  const numLeaves = rag.leafStats.length;
+  const isExternalLeaf = new Uint8Array(numLeaves);
+  let hasAnyExternal = false;
+
+  const wx0 = Math.max(0, Math.floor(bbox.x / rag.scaleX));
+  const wy0 = Math.max(0, Math.floor(bbox.y / rag.scaleY));
+  const wx1 = Math.min(rag.workW - 1, Math.ceil((bbox.x + bbox.width) / rag.scaleX));
+  const wy1 = Math.min(rag.workH - 1, Math.ceil((bbox.y + bbox.height) / rag.scaleY));
+
+  const checkedRoots = new Map<number, boolean>();
+  for (let wy = wy0; wy <= wy1; wy++) {
+    const row = wy * rag.workW;
+    for (let wx = wx0; wx <= wx1; wx++) {
+      const lid = rag.leafMap[row + wx];
+      if (lid < 0 || leafSet.has(lid)) continue;
+      const otherRoot = rag.mergedRootOfLeaf[lid];
+      if (otherRoot === rootId) continue;
+
+      let isExt = checkedRoots.get(otherRoot);
+      if (isExt === undefined) {
+        const otherGrp = rag.mergedObjects.get(otherRoot);
+        if (!otherGrp) {
+          isExt = false;
+        } else {
+          // 1. Is `otherGrp` an enclosing parent container around `grp`?
+          // If so, `applyTransparentCleanup` Path A strips the parent container at full pixel resolution.
+          const isEnclosingParent =
+            otherGrp.area > grp.area * 1.5 && boxOverlapRatioStats(grp, otherGrp) >= 0.75;
+          // 2. Is `otherGrp` a strictly enclosed interior detail of `grp` that does NOT touch the canvas background?
+          // (Note: if `grp` is a Container Card and `otherGrp` is an enclosed UI child, `applyOuterLayerExclusionAndHierarchy` handles it.)
+          const strictlyInsideGrp =
+            otherGrp.minX > grp.minX &&
+            otherGrp.maxX < grp.maxX &&
+            otherGrp.minY > grp.minY &&
+            otherGrp.maxY < grp.maxY;
+          const isInteriorDetail =
+            strictlyInsideGrp &&
+            otherGrp.area < grp.area * 0.65 &&
+            otherGrp.bgContact === 0;
+
+          isExt = !isEnclosingParent && !isInteriorDetail;
+        }
+        checkedRoots.set(otherRoot, isExt);
+      }
+
+      if (isExt) {
+        isExternalLeaf[lid] = 1;
+        hasAnyExternal = true;
+      }
+    }
+  }
+
+  if (!hasAnyExternal) return undefined;
+
+  const bw = bbox.width;
+  const bh = bbox.height;
+  const subMask = new Uint8Array(bw * bh);
+  let markedCount = 0;
+
+  for (let ly = 0; ly < bh; ly++) {
+    const gy = bbox.y + ly;
+    const wy = Math.min(rag.workH - 1, Math.floor(gy / rag.scaleY));
+    const rowOff = ly * bw;
+    for (let lx = 0; lx < bw; lx++) {
+      const gx = bbox.x + lx;
+      const wx = Math.min(rag.workW - 1, Math.floor(gx / rag.scaleX));
+      const centerLid = rag.leafMap[wy * rag.workW + wx];
+
+      let bestExtLeaf = centerLid >= 0 && isExternalLeaf[centerLid] === 1 ? centerLid : -1;
+      let bestGrpLeaf = centerLid >= 0 && leafSet.has(centerLid) ? centerLid : -1;
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const nwy = wy + dy;
+        if (nwy < 0 || nwy >= rag.workH) continue;
+        const wRow = nwy * rag.workW;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nwx = wx + dx;
+          if (nwx < 0 || nwx >= rag.workW) continue;
+          const nLid = rag.leafMap[wRow + nwx];
+          if (nLid < 0) continue;
+          if (bestExtLeaf < 0 && isExternalLeaf[nLid] === 1) {
+            bestExtLeaf = nLid;
+          }
+          if (bestGrpLeaf < 0 && leafSet.has(nLid)) {
+            bestGrpLeaf = nLid;
+          }
+        }
+      }
+
+      if (bestExtLeaf < 0) continue;
+
+      if (bestGrpLeaf < 0) {
+        // Strictly in external object or its immediate 1-cell background halo (away from `grp`)
+        subMask[rowOff + lx] = 1;
+        markedCount++;
+      } else {
+        // Shared boundary zone between `grp` and external object: snap to exact full-res pixel color
+        const pIdx = (gy * width + gx) * 4;
+        const pr = data[pIdx];
+        const pg = data[pIdx + 1];
+        const pb = data[pIdx + 2];
+
+        const grpSt = rag.leafStats[bestGrpLeaf];
+        const gArea = Math.max(1, grpSt.area);
+        const dGrp = colorDistanceSq(
+          pr,
+          pg,
+          pb,
+          grpSt.sumR / gArea,
+          grpSt.sumG / gArea,
+          grpSt.sumB / gArea
+        );
+
+        const extSt = rag.leafStats[bestExtLeaf];
+        const eArea = Math.max(1, extSt.area);
+        const dExt = colorDistanceSq(
+          pr,
+          pg,
+          pb,
+          extSt.sumR / eArea,
+          extSt.sumG / eArea,
+          extSt.sumB / eArea
+        );
+
+        const cellIsExt = centerLid >= 0 && isExternalLeaf[centerLid] === 1;
+        if (dExt < dGrp * 0.92 || (cellIsExt && dGrp >= dExt * 0.85)) {
+          subMask[rowOff + lx] = 1;
+          markedCount++;
+        }
+      }
+    }
+  }
+
+  if (markedCount === 0) return undefined;
+  cleanBinaryMaskSpecks(subMask, bw, bh);
+  return encodeSubMaskToLayerMaskRegion(subMask, bbox);
+}
+
+/**
+ * Given a bounding box (from a preset layer, AI scan, or manual box crop) and optional local seedPoint,
+ * resolves the primary RAG object(s) inside `bbox` and builds an `erasedMask` that masks out any
+ * external neighboring RAG objects intruding into `bbox`.
+ */
+export function buildExternalIntruderMaskForBox(
+  rag: RagSegmentationResult,
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  bbox: PixelBox,
+  seedPoint?: { x: number; y: number }
+): LayerMaskRegion | undefined {
+  if (bbox.width <= 0 || bbox.height <= 0) return undefined;
+
+  if (seedPoint) {
+    const gx = Math.max(0, Math.min(width - 1, Math.round(bbox.x + seedPoint.x)));
+    const gy = Math.max(0, Math.min(height - 1, Math.round(bbox.y + seedPoint.y)));
+    let wx = Math.max(0, Math.min(rag.workW - 1, Math.floor(gx / rag.scaleX)));
+    let wy = Math.max(0, Math.min(rag.workH - 1, Math.floor(gy / rag.scaleY)));
+
+    if (rag.leafMap[wy * rag.workW + wx] < 0) {
+      let found = false;
+      for (let rad = 1; rad <= 8 && !found; rad++) {
+        for (let dy = -rad; dy <= rad && !found; dy++) {
+          for (let dx = -rad; dx <= rad && !found; dx++) {
+            const nx = wx + dx;
+            const ny = wy + dy;
+            if (nx >= 0 && nx < rag.workW && ny >= 0 && ny < rag.workH) {
+              if (rag.leafMap[ny * rag.workW + nx] >= 0) {
+                wx = nx;
+                wy = ny;
+                found = true;
+              }
+            }
+          }
+        }
+      }
+      if (!found) return undefined;
+    }
+
+    const lid = rag.leafMap[wy * rag.workW + wx];
+    const rootId = rag.mergedRootOfLeaf[lid];
+    const grp = rag.mergedObjects.get(rootId);
+    if (!grp) return undefined;
+    return buildExternalIntruderMaskRegion(
+      rag,
+      data,
+      width,
+      height,
+      rootId,
+      grp,
+      new Set(grp.leafIds),
+      bbox
+    );
+  }
+
+  // No seedPoint: collect all RAG objects whose working bounding boxes lie mostly (>= 55%) inside `bbox`
+  const wx0 = Math.max(0, Math.floor(bbox.x / rag.scaleX));
+  const wy0 = Math.max(0, Math.floor(bbox.y / rag.scaleY));
+  const wx1 = Math.min(rag.workW - 1, Math.ceil((bbox.x + bbox.width) / rag.scaleX));
+  const wy1 = Math.min(rag.workH - 1, Math.ceil((bbox.y + bbox.height) / rag.scaleY));
+  const boxStats: LeafRegionStats = {
+    id: -1,
+    area: Math.max(1, (wx1 - wx0 + 1) * (wy1 - wy0 + 1)),
+    minX: wx0,
+    maxX: wx1,
+    minY: wy0,
+    maxY: wy1,
+    perimeter: 0,
+    bgContact: 0,
+    sumR: 0,
+    sumG: 0,
+    sumB: 0,
+  };
+
+  const combinedLeaves = new Set<number>();
+  let primaryRoot = -1;
+  let combinedArea = 0;
+  let minX = rag.workW;
+  let maxX = -1;
+  let minY = rag.workH;
+  let maxY = -1;
+
+  for (const [r, g] of rag.mergedObjects.entries()) {
+    if (boxOverlapRatioStats(g, boxStats) >= 0.55) {
+      if (primaryRoot < 0) primaryRoot = r;
+      combinedArea += g.area;
+      if (g.minX < minX) minX = g.minX;
+      if (g.maxX > maxX) maxX = g.maxX;
+      if (g.minY < minY) minY = g.minY;
+      if (g.maxY > maxY) maxY = g.maxY;
+      for (const lid of g.leafIds) combinedLeaves.add(lid);
+    }
+  }
+
+  if (combinedLeaves.size === 0 || maxX < minX) return undefined;
+  const syntheticGrp: RagMergedGroup = {
+    id: primaryRoot,
+    area: combinedArea,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    perimeter: 0,
+    bgContact: 0,
+    sumR: 0,
+    sumG: 0,
+    sumB: 0,
+    isMultiColor: true,
+    leafIds: Array.from(combinedLeaves),
+  };
+
+  return buildExternalIntruderMaskRegion(
+    rag,
+    data,
+    width,
+    height,
+    primaryRoot,
+    syntheticGrp,
+    combinedLeaves,
+    bbox
+  );
 }
 
 function buildDetectedRegionFromWorkGroup(
@@ -1827,11 +2513,17 @@ function buildDetectedRegionFromWorkGroup(
   const fullArea = Math.max(1, Math.round(geo.area * scaleArea));
 
   const finalShape: ShapeGeometry =
-    grp.isMultiColor && geo.fillRatio < 0.72 && geo.circularity < 0.76
+    grp.isWordLine
+      ? 'icon'
+      : grp.isMultiColor && geo.fillRatio < 0.72 && geo.circularity < 0.76
       ? 'organic'
       : geo.shape;
   const finalCategory: LayerCategory =
-    finalShape === 'organic' ? 'object' : geo.category;
+    grp.isWordLine
+      ? 'ui-element'
+      : finalShape === 'organic'
+      ? 'object'
+      : geo.category;
 
   let seedPoint: { x: number; y: number } | undefined;
   if (typeof seedFullX === 'number' && typeof seedFullY === 'number') {
@@ -1869,10 +2561,43 @@ function buildDetectedRegionFromWorkGroup(
   }
 
   const isMultiColorObject = grp.isMultiColor || finalCategory === 'object';
+  const bbox: PixelBox = { x: bx, y: by, width: bw, height: bh };
+  const erasedMask = buildExternalIntruderMaskRegion(
+    rag,
+    data,
+    width,
+    height,
+    rootId,
+    grp,
+    leafSet,
+    bbox
+  );
 
-  void data;
+  const hasContainerFlag = grp.leafIds.some((lid) => rag.enclosesChild[lid] === 1);
+  const hasStackedFlag = grp.leafIds.some((lid) => rag.isStackedCard[lid] === 1);
+  let label: string;
+  if (hasContainerFlag) {
+    label = 'UI Container Card';
+  } else if (hasStackedFlag) {
+    label = 'Backing Card';
+  } else if (grp.isWordLine) {
+    label = 'Typography Heading';
+  } else if (finalShape === 'pill') {
+    label = 'UI Pill Badge';
+  } else if (finalShape === 'circle') {
+    label = 'Circle Badge';
+  } else if (finalShape === 'square') {
+    label = 'App Tile';
+  } else if (finalShape === 'rectangle') {
+    label = 'UI Card';
+  } else if (isMultiColorObject) {
+    label = 'Graphic Object';
+  } else {
+    label = 'Graphic Element';
+  }
+
   return {
-    bbox: { x: bx, y: by, width: bw, height: bh },
+    bbox,
     shape: finalShape,
     category: finalCategory,
     area: fullArea,
@@ -1881,6 +2606,8 @@ function buildDetectedRegionFromWorkGroup(
     seedPoint,
     bgColor: rag.bg,
     isMultiColorObject,
+    label,
+    erasedMask,
   };
 }
 
