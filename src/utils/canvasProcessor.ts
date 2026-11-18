@@ -23,6 +23,7 @@ import {
 } from './segmentation';
 import { analyzeLayersToCodeSpec } from './imageToCode';
 import { generateRemotionCode, sanitizeLayerFilename } from './remotionCodegen';
+import { buildBatchZipPlan, type BatchZipOrganization } from './batchExport';
 import { readJsHeapMemoryMb, type ExportStageDetail } from './videoExportHelpers';
 import {
   applyLayerMasksToRgba,
@@ -768,6 +769,156 @@ export async function exportRemotionZipBundle(
     encodedCurrent: activeLayers.length,
     outputBytes: blob.size,
     milestone: `Saved ${safeZipName}`,
+  });
+}
+
+export async function exportBatchLayersZip(
+  layers: ExtractedLayer[],
+  selectedIds: ReadonlySet<string>,
+  projectName: string,
+  organization: BatchZipOrganization = 'by-category',
+  onDetail?: (detail: ExportStageDetail) => void
+): Promise<void> {
+  const startedAt = performance.now();
+  const plan = buildBatchZipPlan({
+    layers,
+    selectedIds,
+    projectName,
+    organization,
+  });
+
+  if (plan.entries.length === 0) {
+    throw new Error('Select at least one visible layer to export as a batch ZIP.');
+  }
+
+  const total = plan.entries.length;
+  const emit = (partial: Omit<ExportStageDetail, 'kind' | 'formatLabel' | 'memoryMb' | 'elapsedMs'>) => {
+    onDetail?.({
+      kind: 'zip',
+      formatLabel: 'BATCH ZIP',
+      memoryMb: readJsHeapMemoryMb(),
+      elapsedMs: Math.round(performance.now() - startedAt),
+      ...partial,
+    });
+  };
+
+  emit({
+    step: 'preparing',
+    pct: 6,
+    title: 'Preparing Batch PNG Selection',
+    detail: `Collecting ${total} selected transparent PNG${total === 1 ? '' : 's'}...`,
+    frameCurrent: 0,
+    frameTotal: total,
+    renderedCurrent: 0,
+    encodedCurrent: 0,
+    previewDataUrl: plan.entries[0]?.layer.previewDataUrl,
+    milestone: `Queued ${total} selected layer PNG${total === 1 ? '' : 's'}`,
+  });
+
+  const zip = new JSZip();
+  let collected = 0;
+
+  await Promise.all(
+    plan.entries.map(async (entry) => {
+      const src = entry.layer.previewDataUrl;
+      if (!src) return;
+      if (src.startsWith('data:')) {
+        const base64 = src.split(',')[1];
+        if (base64) {
+          zip.file(entry.archivePath, base64, { base64: true });
+        }
+      } else {
+        const response = await fetch(src);
+        if (!response.ok) {
+          throw new Error(`Failed reading layer asset "${entry.layer.name}" for batch ZIP.`);
+        }
+        const buf = await response.arrayBuffer();
+        zip.file(entry.archivePath, buf);
+      }
+
+      collected += 1;
+      emit({
+        step: 'preparing',
+        pct: 6 + Math.round((collected / total) * 28),
+        title: 'Packaging Selected PNGs',
+        detail: `Added ${collected} / ${total} (${entry.archivePath})`,
+        frameCurrent: collected,
+        frameTotal: total,
+        renderedCurrent: collected,
+        encodedCurrent: 0,
+        previewDataUrl: src,
+      });
+    })
+  );
+
+  zip.file('batch-manifest.json', plan.manifestJson);
+
+  emit({
+    step: 'metadata',
+    pct: 36,
+    title: 'Organizing Batch Archive',
+    detail: `Writing batch-manifest.json (${organization === 'by-category' ? 'grouped by category' : 'flat folder'})...`,
+    frameCurrent: total,
+    frameTotal: total,
+    renderedCurrent: total,
+    encodedCurrent: 0,
+    milestone: 'Organized layer folders & batch-manifest.json',
+  });
+
+  let lastZipPct = 38;
+  const blob = await zip.generateAsync(
+    {
+      type: 'blob',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 3 },
+    },
+    (meta) => {
+      const nextPct = 38 + Math.round((meta.percent / 100) * 57);
+      if (nextPct !== lastZipPct) {
+        lastZipPct = nextPct;
+        emit({
+          step: 'compressing',
+          pct: nextPct,
+          title: 'Compressing Batch ZIP',
+          detail: `Deflating ${total} PNGs (${Math.round(meta.percent)}%)${
+            meta.currentFile ? ` · ${meta.currentFile}` : ''
+          }`,
+          frameCurrent: total,
+          frameTotal: total,
+          renderedCurrent: total,
+          encodedCurrent: Math.round((meta.percent / 100) * total),
+        });
+      }
+    }
+  );
+
+  emit({
+    step: 'downloading',
+    pct: 97,
+    title: 'Downloading Batch ZIP',
+    detail: `Saving ${plan.zipFilename} (${Math.round(blob.size / 1024)} KB)...`,
+    frameCurrent: total,
+    frameTotal: total,
+    renderedCurrent: total,
+    encodedCurrent: total,
+    milestone: `Archive compressed (${Math.round(blob.size / 1024)} KB)`,
+  });
+
+  const blobUrl = URL.createObjectURL(blob);
+  downloadDataUrl(blobUrl, plan.zipFilename);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+
+  emit({
+    step: 'done',
+    pct: 100,
+    title: 'Batch PNG ZIP Ready',
+    detail: `Downloaded ${plan.zipFilename} (${total} PNG${total === 1 ? '' : 's'}, ${Math.round(blob.size / 1024)} KB)`,
+    frameCurrent: total,
+    frameTotal: total,
+    renderedCurrent: total,
+    encodedCurrent: total,
+    outputBytes: blob.size,
+    milestone: `Saved ${plan.zipFilename}`,
   });
 }
 

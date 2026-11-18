@@ -5,6 +5,7 @@ import {
   useVideoConfig,
 } from 'remotion';
 import type { CompositionConfig, ExtractedLayer } from '../types/layers';
+import { getBlendModeCssValue } from '../utils/blendModes';
 import { computeLayerFrameTransform } from '../utils/motionMath';
 
 export interface LayerCompositionProps {
@@ -64,6 +65,7 @@ export const LayerComposition: React.FC<LayerCompositionProps> = ({
               width: layer.bbox.width,
               height: layer.bbox.height,
               zIndex: layer.zIndex,
+              mixBlendMode: getBlendModeCssValue(layer.blendMode),
               opacity: tf.opacity,
               transform: `translate3d(${tf.translateX}px, ${tf.translateY}px, 0) scale(${tf.scaleX}, ${tf.scaleY}) rotate(${tf.rotateDeg}deg)`,
               transformOrigin: 'center center',

@@ -19,10 +19,12 @@ import type {
   CleanupOptions,
   ExitEffect,
   ExtractedLayer,
+  LayerBlendMode,
   LoopEffect,
   MotionConfig,
   MotionPreset,
 } from '../types/layers';
+import { BLEND_MODE_OPTIONS, normalizeBlendMode } from '../utils/blendModes';
 import type { AlignOperation } from '../utils/canvasGuides';
 
 interface LayerInspectorProps {
@@ -33,7 +35,7 @@ interface LayerInspectorProps {
   layer: ExtractedLayer | null;
   onUpdateLayerMeta: (
     id: string,
-    patch: Partial<Pick<ExtractedLayer, 'name' | 'category' | 'shape'>>
+    patch: Partial<Pick<ExtractedLayer, 'name' | 'category' | 'shape' | 'blendMode'>>
   ) => void;
   onToggleLock?: (id: string) => void;
   onAlignLayer?: (id: string, op: AlignOperation) => void;
@@ -279,6 +281,32 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               ))}
             </div>
           )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <label
+              htmlFor="layer-blend-mode-select"
+              className="text-xs text-zinc-600 dark:text-zinc-400 shrink-0"
+            >
+              Blend Mode
+            </label>
+            <select
+              id="layer-blend-mode-select"
+              disabled={layer.locked}
+              value={normalizeBlendMode(layer.blendMode)}
+              onChange={(e) =>
+                onUpdateLayerMeta(layer.id, {
+                  blendMode: e.target.value as LayerBlendMode,
+                })
+              }
+              className="w-36 px-2 py-1 rounded-md bg-zinc-50 dark:bg-[#151820] border border-zinc-300 dark:border-white/[0.07] text-xs font-medium text-zinc-900 dark:text-zinc-100 focus:border-orange-500 focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {BLEND_MODE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         <button

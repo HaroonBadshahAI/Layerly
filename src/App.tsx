@@ -21,6 +21,7 @@ import {
   computeBoxExternalIntruderMask,
   computeLayerOpaqueMaskRegion,
   downloadDataUrl,
+  exportBatchLayersZip,
   exportRemotionZipBundle,
   loadImageToCanvas,
   normalizedBoxToPixelBox,
@@ -136,6 +137,7 @@ function layersEqual(a: PersistedLayer, b: PersistedLayer): boolean {
     a.zIndex === b.zIndex &&
     a.visible === b.visible &&
     a.locked === b.locked &&
+    (a.blendMode ?? 'normal') === (b.blendMode ?? 'normal') &&
     (a.parentLayerId ?? null) === (b.parentLayerId ?? null) &&
     Boolean(a.isParentBase) === Boolean(b.isParentBase) &&
     boxesEqual(a.bbox, b.bbox) &&
@@ -3072,6 +3074,15 @@ export default function App() {
             layers,
             compConfig,
             sourceAsset?.name ?? 'layer-motion-project',
+            onDetail
+          )
+        }
+        onDownloadBatchZip={(selectedIds, organization, onDetail) =>
+          exportBatchLayersZip(
+            layers,
+            selectedIds,
+            sourceAsset?.name ?? 'layer-motion-project',
+            organization,
             onDetail
           )
         }

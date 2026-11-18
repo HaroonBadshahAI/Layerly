@@ -5,11 +5,18 @@ import {
   Copy,
   Download,
   FileArchive,
+  FolderTree,
   Lock,
   Video,
   X,
 } from 'lucide-react';
 import type { CompositionConfig, ExtractedLayer } from '../types/layers';
+import {
+  buildBatchZipPlan,
+  selectAllBatchLayers,
+  toggleBatchLayerSelection,
+  type BatchZipOrganization,
+} from '../utils/batchExport';
 import { generateRemotionCode, sanitizeLayerFilename } from '../utils/remotionCodegen';
 import { formatElapsedTime, type ExportStageDetail } from '../utils/videoExportHelpers';
 import type { VideoExportFormat } from '../utils/videoRenderer';
@@ -23,6 +30,11 @@ interface ExportModalProps {
   projectName?: string;
   onDownloadSingle: (layer: ExtractedLayer, index: number) => void;
   onDownloadZipBundle: (onDetail?: (detail: ExportStageDetail) => void) => Promise<void>;
+  onDownloadBatchZip: (
+    selectedIds: ReadonlySet<string>,
+    organization: BatchZipOrganization,
+    onDetail?: (detail: ExportStageDetail) => void
+  ) => Promise<void>;
   onDownloadVideo: (format: VideoExportFormat) => Promise<void>;
   onCancelMp4: () => void;
   onPauseMp4?: () => void;
@@ -47,6 +59,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   projectName = 'LayerMotion Scene',
   onDownloadSingle,
   onDownloadZipBundle,
+  onDownloadBatchZip,
   onDownloadVideo,
   onCancelMp4,
   onPauseMp4,
@@ -62,7 +75,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onClearExportDetail,
   onZipStateChange,
 }) => {
-  const [activeTab, setActiveTab] = useState<'assets' | 'code'>('assets');
+  const [activeTab, setActiveTab] = useState<'assets' | 'batch' | 'code'>('assets');
   const [videoFormat, setVideoFormat] = useState<VideoExportFormat>('mp4');
   const [copied, setCopied] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
@@ -71,8 +84,59 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [downloadedSingleName, setDownloadedSingleName] = useState<string | null>(null);
   const [lockNudge, setLockNudge] = useState(false);
   const [milestones, setMilestones] = useState<ExportMilestoneItem[]>([]);
+  const [batchOrganization, setBatchOrganization] =
+    useState<BatchZipOrganization>('by-category');
+  const [batchSelectedIds, setBatchSelectedIds] = useState<Set<string>>(() => new Set());
+  const batchInitializedRef = useRef(false);
   const lastMilestoneRef = useRef<string>('');
   const milestoneSeqRef = useRef<number>(0);
+
+  const activeLayers = useMemo(
+    () =>
+      [...layers]
+        .filter((l) => l.visible && l.previewDataUrl)
+        .sort((a, b) => a.zIndex - b.zIndex),
+    [layers]
+  );
+
+  useEffect(() => {
+    if (!isOpen) {
+      batchInitializedRef.current = false;
+      return;
+    }
+    const validIds = new Set(activeLayers.map((l) => l.id));
+    if (!batchInitializedRef.current) {
+      batchInitializedRef.current = true;
+      setBatchSelectedIds(selectAllBatchLayers(activeLayers));
+      return;
+    }
+    setBatchSelectedIds((prev) => {
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [isOpen, activeLayers]);
+
+  const batchPlan = useMemo(
+    () =>
+      buildBatchZipPlan({
+        layers: activeLayers,
+        selectedIds: batchSelectedIds,
+        projectName,
+        organization: batchOrganization,
+      }),
+    [activeLayers, batchSelectedIds, projectName, batchOrganization]
+  );
+
+  const batchPathByLayerId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of batchPlan.entries) {
+      map.set(entry.layer.id, entry.archivePath);
+    }
+    return map;
+  }, [batchPlan]);
 
   const isExportLocked = (isExportingMp4 && !isExportPaused) || isZipping;
 
@@ -156,10 +220,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   if (!isOpen) return null;
 
-  const activeLayers = [...layers]
-    .filter((l) => l.visible && l.previewDataUrl)
-    .sort((a, b) => a.zIndex - b.zIndex);
-
   const remotionCode = generateRemotionCode(layers, config);
 
   const handleCopyCode = async () => {
@@ -191,6 +251,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   };
 
+  const handleBatchZip = async () => {
+    if (batchSelectedIds.size === 0) {
+      setZipError('Select at least one layer to download a Batch PNG ZIP.');
+      return;
+    }
+    setIsZipping(true);
+    onZipStateChange?.(true);
+    setZipError(null);
+    setMilestones([]);
+    lastMilestoneRef.current = '';
+    onClearExportDetail?.();
+    onDismissExportError();
+    try {
+      await onDownloadBatchZip(batchSelectedIds, batchOrganization, (detail) =>
+        setZipDetail(detail)
+      );
+    } catch (err) {
+      setZipError(err instanceof Error ? err.message : 'Failed to build batch PNG ZIP.');
+      setZipDetail(null);
+    } finally {
+      setIsZipping(false);
+      onZipStateChange?.(false);
+    }
+  };
+
   const handleSingleClick = (layer: ExtractedLayer, index: number) => {
     setZipError(null);
     onDismissExportError();
@@ -204,6 +289,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const combinedError = exportError || zipError;
   const showStudioView = Boolean(activeDetail);
+  const selectedBatchCount = batchPlan.entries.length;
+  const allBatchSelected =
+    activeLayers.length > 0 && selectedBatchCount === activeLayers.length;
 
   return (
     <div
@@ -329,7 +417,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
         )}
 
-        {/* Active / Completed Animated Studio View OR Asset & TSX Browser */}
+        {/* Active / Completed Animated Studio View OR Asset, Batch & TSX Browser */}
         {showStudioView && activeDetail ? (
           <ExportStudioView
             detail={activeDetail}
@@ -352,12 +440,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         ) : (
           <>
             {/* Sub-tabs */}
-            <div className="px-6 py-2.5 border-b border-zinc-200 dark:border-white/[0.06] bg-zinc-50 dark:bg-[#0B0C10] flex items-center justify-between gap-2">
+            <div className="px-6 py-2.5 border-b border-zinc-200 dark:border-white/[0.06] bg-zinc-50 dark:bg-[#0B0C10] flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1 p-0.5 bg-zinc-200/70 dark:bg-[#151820] rounded-lg">
                 <button
                   type="button"
                   onClick={() => setActiveTab('assets')}
-                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     activeTab === 'assets'
                       ? 'bg-white text-zinc-900 shadow-xs dark:shadow-none dark:bg-[#252A36] dark:text-white'
                       : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
@@ -367,8 +455,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveTab('batch')}
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    activeTab === 'batch'
+                      ? 'bg-white text-zinc-900 shadow-xs dark:shadow-none dark:bg-[#252A36] dark:text-white'
+                      : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  Batch PNGs (.zip)
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveTab('code')}
-                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     activeTab === 'code'
                       ? 'bg-white text-zinc-900 shadow-xs dark:shadow-none dark:bg-[#252A36] dark:text-white'
                       : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
@@ -383,6 +482,51 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <Check className="w-3 h-3" />
                   Downloaded {downloadedSingleName}
                 </span>
+              )}
+
+              {activeTab === 'batch' && activeLayers.length > 0 && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-mono text-zinc-600 dark:text-zinc-400 tabular-nums">
+                    {selectedBatchCount} of {activeLayers.length} selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBatchSelectedIds(
+                        allBatchSelected ? new Set() : selectAllBatchLayers(activeLayers)
+                      )
+                    }
+                    className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-white/[0.08] bg-white hover:bg-zinc-100 dark:bg-[#151820] dark:hover:bg-[#1E222D] text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
+                  >
+                    {allBatchSelected ? 'Clear Selection' : 'Select All'}
+                  </button>
+                  <div className="flex items-center gap-1 text-xs">
+                    <FolderTree className="w-3.5 h-3.5 text-zinc-400" aria-hidden="true" />
+                    <label className="sr-only" htmlFor="batch-zip-folder-org">
+                      ZIP folder structure
+                    </label>
+                    <select
+                      id="batch-zip-folder-org"
+                      value={batchOrganization}
+                      onChange={(e) =>
+                        setBatchOrganization(e.target.value as BatchZipOrganization)
+                      }
+                      className="px-2 py-1 rounded-md border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#151820] text-xs text-zinc-700 dark:text-zinc-200 focus:border-orange-500 focus:outline-none cursor-pointer"
+                    >
+                      <option value="by-category">Folders by Category</option>
+                      <option value="flat">Single Folder (pngs/)</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={selectedBatchCount === 0 || isZipping || isExportingMp4}
+                    onClick={handleBatchZip}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-zinc-950 disabled:opacity-45 font-semibold text-xs transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <FileArchive className="w-3.5 h-3.5" />
+                    <span>Download Batch ZIP ({selectedBatchCount})</span>
+                  </button>
+                </div>
               )}
 
               {activeTab === 'code' && (
@@ -448,6 +592,80 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                         </div>
                       </div>
                     ))}
+                  </div>
+                )
+              ) : activeTab === 'batch' ? (
+                activeLayers.length === 0 ? (
+                  <div className="py-12 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                    No visible layers to batch export. Scan or Smart Select an element first.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                      Choose which transparent layer PNGs to bundle into{' '}
+                      <span className="font-mono text-zinc-700 dark:text-zinc-200">
+                        {batchPlan.zipFilename}
+                      </span>{' '}
+                      alongside <span className="font-mono">batch-manifest.json</span>.
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {activeLayers.map((layer, index) => {
+                        const isChecked = batchSelectedIds.has(layer.id);
+                        const archivePath =
+                          batchPathByLayerId.get(layer.id) ??
+                          sanitizeLayerFilename(layer.name, index);
+                        return (
+                          <div
+                            key={layer.id}
+                            className={`rounded-lg border overflow-hidden flex flex-col transition-colors ${
+                              isChecked
+                                ? 'border-orange-500/80 bg-orange-500/[0.04] dark:bg-orange-500/[0.06]'
+                                : 'border-zinc-200 dark:border-white/[0.08] bg-zinc-50 dark:bg-[#0B0D11] opacity-75'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setBatchSelectedIds((prev) =>
+                                  toggleBatchLayerSelection(prev, layer.id)
+                                )
+                              }
+                              aria-pressed={isChecked}
+                              aria-label={`Toggle ${layer.name} batch selection`}
+                              className="h-28 checkerboard-bg p-3 flex items-center justify-center border-b border-zinc-200 dark:border-white/[0.07] cursor-pointer relative"
+                            >
+                              <img
+                                src={layer.previewDataUrl}
+                                alt={layer.name}
+                                className="max-w-full max-h-full object-contain pointer-events-none"
+                              />
+                            </button>
+                            <label className="p-3 flex items-center justify-between gap-2 cursor-pointer">
+                              <div className="min-w-0">
+                                <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                                  {layer.name}
+                                </div>
+                                <div className="text-[11px] font-mono text-zinc-500 truncate tabular-nums">
+                                  {archivePath} · {Math.round(layer.bbox.width)}×
+                                  {Math.round(layer.bbox.height)}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                aria-label={`Select ${layer.name} for batch export`}
+                                onChange={() =>
+                                  setBatchSelectedIds((prev) =>
+                                    toggleBatchLayerSelection(prev, layer.id)
+                                  )
+                                }
+                                className="w-4 h-4 accent-orange-500 rounded shrink-0 cursor-pointer"
+                              />
+                            </label>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )
               ) : (

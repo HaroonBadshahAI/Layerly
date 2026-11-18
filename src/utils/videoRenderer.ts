@@ -1,4 +1,5 @@
 import type { CompositionConfig, ExtractedLayer } from '../types/layers';
+import { getBlendModeCanvasOperation } from './blendModes';
 import { computeLayerFrameTransform } from './motionMath';
 import {
   buildFrameTransformSignature,
@@ -606,6 +607,7 @@ export async function exportCompositionVideo({
 
             ctx.save();
             ctx.globalAlpha = tf.opacity;
+            ctx.globalCompositeOperation = getBlendModeCanvasOperation(layer.blendMode);
             if (tf.blurPx > 0.1) {
               ctx.filter = `blur(${(tf.blurPx * renderScaleX).toFixed(1)}px)`;
             }

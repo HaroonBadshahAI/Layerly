@@ -95,6 +95,20 @@ export interface MotionConfig {
   exitEffect?: ExitEffect;
 }
 
+export type LayerBlendMode =
+  | 'normal'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'hard-light'
+  | 'soft-light'
+  | 'difference'
+  | 'exclusion';
+
 export interface ExtractedLayer {
   id: string;
   name: string;
@@ -106,6 +120,8 @@ export interface ExtractedLayer {
   zIndex: number;
   visible: boolean;
   locked: boolean;
+  /** CSS mix-blend-mode applied when compositing this layer over underlying layers */
+  blendMode?: LayerBlendMode;
   confidence: number;
   sourceMethod: 'ai-scan' | 'shape-scan' | 'smart-select' | 'smart-brush' | 'manual-crop' | 'parent-base';
   /** Optional parent layer ID for child crops and non-destructive pixel restoration */

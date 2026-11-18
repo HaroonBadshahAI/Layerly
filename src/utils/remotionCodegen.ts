@@ -37,6 +37,7 @@ export function generateRemotionCode(
     width: ${Math.round(layer.bbox.width)},
     height: ${Math.round(layer.bbox.height)},
     zIndex: ${layer.zIndex},
+    blendMode: ${JSON.stringify(layer.blendMode ?? 'normal')},
     preset: ${JSON.stringify(layer.motion.preset)},
     startFrame: ${layer.motion.startFrame},
     durationFrames: ${layer.motion.durationFrames},
@@ -72,6 +73,7 @@ interface LayerAsset {
   width: number;
   height: number;
   zIndex: number;
+  blendMode: string;
   preset: string;
   startFrame: number;
   durationFrames: number;
@@ -184,6 +186,7 @@ export const LayerMotionScene: React.FC = () => {
               width: layer.width,
               height: layer.height,
               zIndex: layer.zIndex,
+              mixBlendMode: layer.blendMode === 'normal' ? undefined : (layer.blendMode as React.CSSProperties['mixBlendMode']),
               opacity,
               transform: \`translate3d(\${translateX}px, \${translateY}px, 0) scale(\${scaleX}, \${scaleY}) rotate(\${rotateDeg}deg)\`,
               transformOrigin: 'center center',

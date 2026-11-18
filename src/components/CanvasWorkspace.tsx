@@ -30,6 +30,7 @@ import type {
   SourceImageAsset,
 } from '../types/layers';
 import { decodeMaskRegionIntoBox } from '../utils/layerMasks';
+import { getBlendModeCssValue } from '../utils/blendModes';
 import { computeSnapBox, type SnapGuide } from '../utils/canvasGuides';
 import {
   BASE_CANVAS_WIDTH,
@@ -1549,6 +1550,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                             height: `${heightPct}%`,
                             zIndex: layer.zIndex,
                             opacity: isDimmed ? 0.35 : 1,
+                            mixBlendMode:
+                              viewMode === 'isolated'
+                                ? getBlendModeCssValue(layer.blendMode)
+                                : undefined,
                             imageRendering: zoom >= 3 ? 'pixelated' : 'auto',
                             filter:
                               viewMode === 'matte'
