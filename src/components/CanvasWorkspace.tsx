@@ -1,15 +1,22 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Check,
+  ChevronDown,
   Crosshair,
   Eraser,
   Eye,
+  Focus,
+  Grid3x3,
+  Hand,
   Layers,
+  Map as MapIcon,
   Maximize2,
   MousePointer,
   Paintbrush,
   PanelLeft,
   PanelRight,
   Redo2,
+  Scan,
   SquareDashedMousePointer,
   SquareX,
   Undo2,
@@ -24,13 +31,24 @@ import type {
 } from '../types/layers';
 import { decodeMaskRegionIntoBox } from '../utils/layerMasks';
 import { computeSnapBox, type SnapGuide } from '../utils/canvasGuides';
+import {
+  BASE_CANVAS_WIDTH,
+  clampZoom,
+  computeAnchoredScroll,
+  computeFitZoom,
+  computeStagePixelSize,
+  computeZoomToSelection,
+  stepZoom,
+  ZOOM_PRESETS,
+} from '../utils/canvasViewport';
 
 export type CanvasToolMode =
   | 'smart-select'
   | 'smart-brush'
   | 'manual-crop'
   | 'eraser'
-  | 'inspect';
+  | 'inspect'
+  | 'pan';
 
 type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
@@ -140,6 +158,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   const [zoom, setZoom] = useState<number>(1);
   const [viewMode, setViewMode] = useState<'source' | 'isolated' | 'matte'>('source');
+  const [showGrid, setShowGrid] = useState<boolean>(false);
+  const [showBounds, setShowBounds] = useState<boolean>(true);
+  const [showMinimap, setShowMinimap] = useState<boolean>(true);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState<boolean>(false);
   const [hoveredLayerId, setHoveredLayerId] = useState<string | null>(null);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
@@ -152,13 +174,33 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [eraserFeather, setEraserFeather] = useState<number>(0);
   const [dimOtherLayers, setDimOtherLayers] = useState<boolean>(true);
   const [cursorImgPos, setCursorImgPos] = useState<{ x: number; y: number } | null>(null);
+  const [livePointerCoords, setLivePointerCoords] = useState<{ x: number; y: number } | null>(null);
   const [isBrushDragging, setIsBrushDragging] = useState<boolean>(false);
   const [isErasingDragging, setIsErasingDragging] = useState<boolean>(false);
   const [strokeDrawTick, setStrokeDrawTick] = useState<number>(0);
   const [spaceHeld, setSpaceHeld] = useState<boolean>(false);
   const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [isMinimapDragging, setIsMinimapDragging] = useState<boolean>(false);
   const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
+  const [viewportMetrics, setViewportMetrics] = useState<{
+    scrollLeft: number;
+    scrollTop: number;
+    scrollWidth: number;
+    scrollHeight: number;
+    clientWidth: number;
+    clientHeight: number;
+  }>({
+    scrollLeft: 0,
+    scrollTop: 0,
+    scrollWidth: 0,
+    scrollHeight: 0,
+    clientWidth: 0,
+    clientHeight: 0,
+  });
 
+  const zoomMenuRef = useRef<HTMLDivElement | null>(null);
+  const minimapRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollRef = useRef<{ scrollLeft: number; scrollTop: number } | null>(null);
   const panOriginRef = useRef<{
     clientX: number;
     clientY: number;
@@ -218,23 +260,220 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
   }, [selectedLayerId, layers]);
 
-  // Spacebar hold for hand panning + pan pointer listeners
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.tagName === 'BUTTON' ||
-          target.isContentEditable)
-      ) {
+  const syncViewportMetrics = useCallback(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    setViewportMetrics({
+      scrollLeft: vp.scrollLeft,
+      scrollTop: vp.scrollTop,
+      scrollWidth: vp.scrollWidth,
+      scrollHeight: vp.scrollHeight,
+      clientWidth: vp.clientWidth,
+      clientHeight: vp.clientHeight,
+    });
+  }, []);
+
+  const applyAnchoredZoom = useCallback(
+    (nextZoom: number, anchorClient?: { clientX: number; clientY: number }) => {
+      const clamped = clampZoom(nextZoom);
+      const vp = viewportRef.current;
+      const st = stageRef.current;
+      if (!vp || !st || !sourceAsset) {
+        setZoom(clamped);
         return;
       }
-      e.preventDefault();
-      setSpaceHeld(true);
+
+      const vpRect = vp.getBoundingClientRect();
+      const stRect = st.getBoundingClientRect();
+      const pointerX = anchorClient
+        ? anchorClient.clientX
+        : vpRect.left + vpRect.width / 2;
+      const pointerY = anchorClient
+        ? anchorClient.clientY
+        : vpRect.top + vpRect.height / 2;
+
+      const normX = Math.max(0, Math.min(1, (pointerX - stRect.left) / Math.max(1, stRect.width)));
+      const normY = Math.max(0, Math.min(1, (pointerY - stRect.top) / Math.max(1, stRect.height)));
+      const nextSize = computeStagePixelSize(
+        sourceAsset.width,
+        sourceAsset.height,
+        clamped,
+        BASE_CANVAS_WIDTH
+      );
+      const stagePadding = window.innerWidth >= 640 ? 32 : 16;
+
+      pendingScrollRef.current = computeAnchoredScroll({
+        normX,
+        normY,
+        stageWidth: nextSize.width,
+        stageHeight: nextSize.height,
+        viewportWidth: vp.clientWidth,
+        viewportHeight: vp.clientHeight,
+        pointerOffsetX: pointerX - vpRect.left,
+        pointerOffsetY: pointerY - vpRect.top,
+        stagePadding,
+      });
+      setZoom(clamped);
+    },
+    [sourceAsset]
+  );
+
+  const handleFitToScreen = useCallback(() => {
+    const vp = viewportRef.current;
+    if (!vp || !sourceAsset) {
+      setZoom(1);
+      return;
+    }
+    const pad = window.innerWidth >= 640 ? 48 : 24;
+    const fitZoom = computeFitZoom({
+      viewportWidth: vp.clientWidth,
+      viewportHeight: vp.clientHeight,
+      imageWidth: sourceAsset.width,
+      imageHeight: sourceAsset.height,
+      baseWidth: BASE_CANVAS_WIDTH,
+      padding: pad,
+    });
+    pendingScrollRef.current = { scrollLeft: 0, scrollTop: 0 };
+    setZoom(fitZoom);
+  }, [sourceAsset]);
+
+  const handleZoomToSelection = useCallback(() => {
+    const vp = viewportRef.current;
+    const active = layers.find((l) => l.id === selectedLayerId && l.visible);
+    if (!vp || !sourceAsset || !active) return;
+    const stagePadding = window.innerWidth >= 640 ? 32 : 16;
+    const target = computeZoomToSelection({
+      bbox: active.bbox,
+      imageWidth: sourceAsset.width,
+      imageHeight: sourceAsset.height,
+      viewportWidth: vp.clientWidth,
+      viewportHeight: vp.clientHeight,
+      baseWidth: BASE_CANVAS_WIDTH,
+      padding: 96,
+      stagePadding,
+    });
+    pendingScrollRef.current = {
+      scrollLeft: target.scrollLeft,
+      scrollTop: target.scrollTop,
+    };
+    setZoom(target.zoom);
+  }, [layers, selectedLayerId, sourceAsset]);
+
+  useLayoutEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    if (pendingScrollRef.current) {
+      vp.scrollLeft = pendingScrollRef.current.scrollLeft;
+      vp.scrollTop = pendingScrollRef.current.scrollTop;
+      pendingScrollRef.current = null;
+    }
+    syncViewportMetrics();
+  }, [zoom, sourceAsset, syncViewportMetrics]);
+
+  // Keep viewport metrics synced on resize
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    syncViewportMetrics();
+    const ro = new ResizeObserver(() => syncViewportMetrics());
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, [syncViewportMetrics, sourceAsset]);
+
+  // Non-passive wheel handler so Ctrl/Cmd+Wheel (and trackpad pinch) & Alt+Wheel zoom smoothly without page zoom
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.12 : 0.89;
+        applyAnchoredZoom(zoom * factor, { clientX: e.clientX, clientY: e.clientY });
+      }
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [zoom, applyAnchoredZoom]);
+
+  // Close zoom preset menu on outside click
+  useEffect(() => {
+    if (!zoomMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (zoomMenuRef.current && !zoomMenuRef.current.contains(e.target as Node)) {
+        setZoomMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onDown);
+    return () => window.removeEventListener('pointerdown', onDown);
+  }, [zoomMenuOpen]);
+
+  // Spacebar hold for hand panning + canvas studio keyboard shortcuts
+  useEffect(() => {
+    const isTypingTarget = (target: HTMLElement | null) =>
+      Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (isTypingTarget(target)) return;
+
+      if (e.code === 'Space' && !e.repeat) {
+        if (target?.tagName === 'BUTTON') return;
+        e.preventDefault();
+        setSpaceHeld(true);
+        return;
+      }
+
+      if (e.key === 'Escape' && zoomMenuOpen) {
+        setZoomMenuOpen(false);
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (e.key === '=' || e.key === '+' || (mod && (e.key === '=' || e.key === '+'))) {
+        e.preventDefault();
+        applyAnchoredZoom(stepZoom(zoom, 'in'));
+        return;
+      }
+      if (e.key === '-' || e.key === '_' || (mod && e.key === '-')) {
+        e.preventDefault();
+        applyAnchoredZoom(stepZoom(zoom, 'out'));
+        return;
+      }
+      if (mod && e.key === '0') {
+        e.preventDefault();
+        handleFitToScreen();
+        return;
+      }
+      if (mod || e.altKey) return;
+
+      if (e.key === '0' || e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        handleFitToScreen();
+      } else if (e.key === '1') {
+        e.preventDefault();
+        applyAnchoredZoom(1);
+      } else if (e.shiftKey && (e.key === '2' || e.key === '@')) {
+        e.preventDefault();
+        handleZoomToSelection();
+      } else if (e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        onToolModeChange('pan');
+      } else if (e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        onToolModeChange('inspect');
+      } else if (e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        setShowGrid((g) => !g);
+      } else if (e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        setShowBounds((b) => !b);
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
@@ -252,7 +491,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, []);
+  }, [zoom, zoomMenuOpen, applyAnchoredZoom, handleFitToScreen, handleZoomToSelection, onToolModeChange]);
 
   useEffect(() => {
     if (!isPanning) return;
@@ -262,6 +501,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       if (!origin || !vp) return;
       vp.scrollLeft = origin.scrollLeft - (e.clientX - origin.clientX);
       vp.scrollTop = origin.scrollTop - (e.clientY - origin.clientY);
+      syncViewportMetrics();
     };
     const onUp = () => {
       panOriginRef.current = null;
@@ -275,7 +515,39 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
-  }, [isPanning]);
+  }, [isPanning, syncViewportMetrics]);
+
+  // Minimap click & drag navigation
+  const jumpScrollFromMinimap = useCallback(
+    (clientX: number, clientY: number) => {
+      const mini = minimapRef.current;
+      const vp = viewportRef.current;
+      if (!mini || !vp) return;
+      const rect = mini.getBoundingClientRect();
+      const normX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      const normY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+      const maxLeft = Math.max(0, vp.scrollWidth - vp.clientWidth);
+      const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+      vp.scrollLeft = Math.max(0, Math.min(maxLeft, Math.round(normX * vp.scrollWidth - vp.clientWidth / 2)));
+      vp.scrollTop = Math.max(0, Math.min(maxTop, Math.round(normY * vp.scrollHeight - vp.clientHeight / 2)));
+      syncViewportMetrics();
+    },
+    [syncViewportMetrics]
+  );
+
+  useEffect(() => {
+    if (!isMinimapDragging) return;
+    const onMove = (e: PointerEvent) => jumpScrollFromMinimap(e.clientX, e.clientY);
+    const onUp = () => setIsMinimapDragging(false);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [isMinimapDragging, jumpScrollFromMinimap]);
 
   // Enter extracts and Escape clears an active Smart Brush selection
   useEffect(() => {
@@ -769,6 +1041,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       ? 'Box Crop'
       : toolMode === 'eraser'
       ? 'Layer Eraser'
+      : toolMode === 'pan'
+      ? 'Hand / Pan'
       : 'Select & Move';
 
   const helperText =
@@ -782,7 +1056,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       ? 'Drag across any region to crop a clean transparent cutout'
       : toolMode === 'eraser'
       ? 'Paint on the selected layer to erase pixels — removed parts automatically restore to the parent layer'
+      : toolMode === 'pan'
+      ? 'Drag canvas to pan · Ctrl/Cmd+Wheel or +/- to zoom · F to fit'
       : 'Drag a box to reposition or pull handles to resize';
+
+  const stageSize = computeStagePixelSize(
+    sourceAsset.width,
+    sourceAsset.height,
+    zoom,
+    BASE_CANVAS_WIDTH
+  );
+  const overflowsViewport =
+    viewportMetrics.scrollWidth > viewportMetrics.clientWidth + 4 ||
+    viewportMetrics.scrollHeight > viewportMetrics.clientHeight + 4;
 
   return (
     <div className="flex-1 flex flex-col min-w-0 bg-zinc-50 dark:bg-[#090A0D] relative overflow-hidden">
@@ -867,6 +1153,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 type="button"
                 onClick={() => onToolModeChange('inspect')}
                 aria-label="Inspect and Move Layers tool"
+                title="Select & Move (V)"
                 className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   toolMode === 'inspect'
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
@@ -876,6 +1163,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 <MousePointer className="w-3.5 h-3.5" />
                 <span className="hidden 2xl:inline">Select &amp;</span>
                 <span>Move</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onToolModeChange('pan')}
+                aria-label="Pan canvas tool"
+                title="Hand / Pan (H or hold Space)"
+                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  toolMode === 'pan'
+                    ? 'bg-orange-500 text-zinc-950 font-semibold'
+                    : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
+                }`}
+              >
+                <Hand className="w-3.5 h-3.5" />
+                <span className="hidden 2xl:inline">Pan</span>
               </button>
             </div>
 
@@ -946,36 +1247,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 }`}
               >
                 Matte
-              </button>
-            </div>
-
-            <div className="hidden md:flex items-center gap-0.5 bg-zinc-100 dark:bg-[#151820] rounded-lg px-1 py-0.5">
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.15).toFixed(2))))}
-                aria-label="Zoom out"
-                className="p-1 text-zinc-500 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white rounded cursor-pointer"
-              >
-                <ZoomOut className="w-3.5 h-3.5" />
-              </button>
-              <span className="font-mono text-[11px] text-zinc-700 dark:text-zinc-300 w-9 text-center tabular-nums">
-                {Math.round(zoom * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(3, Number((z + 0.15).toFixed(2))))}
-                aria-label="Zoom in"
-                className="p-1 text-zinc-500 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white rounded cursor-pointer"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoom(1)}
-                aria-label="Reset zoom"
-                className="p-1 text-zinc-500 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white rounded cursor-pointer"
-              >
-                <Maximize2 className="w-3 h-3" />
               </button>
             </div>
           </div>
@@ -1180,126 +1451,146 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         </div>
       </div>
 
-      {/* Interactive Viewport Stage */}
-      <div
-        ref={viewportRef}
-        onWheel={(e) => {
-          if (e.ctrlKey || e.metaKey) {
-            e.preventDefault();
-            const factor = e.deltaY < 0 ? 1.1 : 0.9;
-            setZoom((z) => Math.max(0.4, Math.min(3, Number((z * factor).toFixed(2)))));
-          }
-        }}
-        onPointerDownCapture={(e) => {
-          const vp = viewportRef.current;
-          if (!vp) return;
-          if (e.button === 1 || (spaceHeld && e.button === 0)) {
-            e.preventDefault();
-            e.stopPropagation();
-            panOriginRef.current = {
-              clientX: e.clientX,
-              clientY: e.clientY,
-              scrollLeft: vp.scrollLeft,
-              scrollTop: vp.scrollTop,
-            };
-            setIsPanning(true);
-          }
-        }}
-        className="flex-1 overflow-auto flex items-center justify-center p-4 sm:p-8 checkerboard-bg relative"
-      >
+      {/* Interactive Viewport Stage Wrapper (anchors floating coordinate & minimap HUDs) */}
+      <div className="flex-1 min-h-0 relative flex overflow-hidden">
         <div
-          ref={stageRef}
-          data-testid="interactive-canvas-stage"
-          onPointerDown={handleStagePointerDown}
-          onPointerMove={(e) => {
-            if (toolMode === 'smart-brush' || toolMode === 'eraser') {
-              setCursorImgPos(computeImageCoords(e.clientX, e.clientY));
+          ref={viewportRef}
+          data-testid="canvas-viewport-scroll"
+          onScroll={syncViewportMetrics}
+          onPointerDownCapture={(e) => {
+            const vp = viewportRef.current;
+            if (!vp) return;
+            if (e.button === 1 || (spaceHeld && e.button === 0) || (toolMode === 'pan' && e.button === 0)) {
+              e.preventDefault();
+              e.stopPropagation();
+              panOriginRef.current = {
+                clientX: e.clientX,
+                clientY: e.clientY,
+                scrollLeft: vp.scrollLeft,
+                scrollTop: vp.scrollTop,
+              };
+              setIsPanning(true);
             }
           }}
-          onPointerLeave={() => setCursorImgPos(null)}
-          style={{
-            width:
-              zoom <= 1
-                ? `min(100%, ${Math.round(780 * zoom)}px)`
-                : `${Math.round(780 * zoom)}px`,
-            aspectRatio: `${sourceAsset.width} / ${sourceAsset.height}`,
-            cursor: isPanning
-              ? 'grabbing'
-              : spaceHeld
-              ? 'grab'
-              : toolMode === 'smart-brush' || toolMode === 'eraser'
-              ? 'none'
-              : toolMode === 'smart-select' || toolMode === 'manual-crop'
-              ? 'crosshair'
-              : activeInteraction?.kind === 'move'
-              ? 'grabbing'
-              : 'default',
-            touchAction: 'none',
-          }}
-          className="relative isolate select-none shadow-2xl border border-zinc-300 dark:border-white/[0.1] rounded-lg overflow-hidden shrink-0 transition-transform duration-100"
+          className="flex-1 overflow-auto flex checkerboard-bg relative"
         >
-          {viewMode === 'source' ? (
-            <img
-              src={sourceAsset.url}
-              alt={sourceAsset.name}
-              referrerPolicy="no-referrer"
-              draggable={false}
-              className="w-full h-full object-fill block pointer-events-none"
-            />
-          ) : (
+          <div className="m-auto p-4 sm:p-8 shrink-0">
             <div
-              data-testid={viewMode === 'matte' ? 'alpha-matte-stage' : 'cutouts-composite-stage'}
-              className={`w-full h-full relative ${
-                viewMode === 'matte' ? 'bg-[#050608]' : 'checkerboard-light'
-              }`}
+              ref={stageRef}
+              data-testid="interactive-canvas-stage"
+              onPointerDown={handleStagePointerDown}
+              onPointerMove={(e) => {
+                const coords = computeImageCoords(e.clientX, e.clientY);
+                setLivePointerCoords(coords);
+                if (toolMode === 'smart-brush' || toolMode === 'eraser') {
+                  setCursorImgPos(coords);
+                }
+              }}
+              onPointerLeave={() => {
+                setCursorImgPos(null);
+                setLivePointerCoords(null);
+              }}
+              style={{
+                width: `${stageSize.width}px`,
+                height: `${stageSize.height}px`,
+                cursor: isPanning
+                  ? 'grabbing'
+                  : spaceHeld || toolMode === 'pan'
+                  ? 'grab'
+                  : toolMode === 'smart-brush' || toolMode === 'eraser'
+                  ? 'none'
+                  : toolMode === 'smart-select' || toolMode === 'manual-crop'
+                  ? 'crosshair'
+                  : activeInteraction?.kind === 'move'
+                  ? 'grabbing'
+                  : 'default',
+                touchAction: 'none',
+              }}
+              className="relative isolate select-none shadow-2xl border border-zinc-300 dark:border-white/[0.1] rounded-lg overflow-hidden shrink-0"
             >
-              {sortedLayers
-                .filter((l) => l.visible && l.previewDataUrl)
-                .map((layer) => {
+              {viewMode === 'source' ? (
+                <img
+                  src={sourceAsset.url}
+                  alt={sourceAsset.name}
+                  referrerPolicy="no-referrer"
+                  draggable={false}
+                  style={{ imageRendering: zoom >= 3 ? 'pixelated' : 'auto' }}
+                  className="w-full h-full object-fill block pointer-events-none"
+                />
+              ) : (
+                <div
+                  data-testid={viewMode === 'matte' ? 'alpha-matte-stage' : 'cutouts-composite-stage'}
+                  className={`w-full h-full relative ${
+                    viewMode === 'matte' ? 'bg-[#050608]' : 'checkerboard-light'
+                  }`}
+                >
+                  {sortedLayers
+                    .filter((l) => l.visible && l.previewDataUrl)
+                    .map((layer) => {
+                      const leftPct = (layer.bbox.x / sourceAsset.width) * 100;
+                      const topPct = (layer.bbox.y / sourceAsset.height) * 100;
+                      const widthPct = (layer.bbox.width / sourceAsset.width) * 100;
+                      const heightPct = (layer.bbox.height / sourceAsset.height) * 100;
+                      const isDimmed =
+                        toolMode === 'eraser' &&
+                        dimOtherLayers &&
+                        selectedLayerId !== null &&
+                        layer.id !== selectedLayerId;
+                      return (
+                        <img
+                          key={layer.id}
+                          src={layer.previewDataUrl}
+                          alt={layer.name}
+                          draggable={false}
+                          style={{
+                            left: `${leftPct}%`,
+                            top: `${topPct}%`,
+                            width: `${widthPct}%`,
+                            height: `${heightPct}%`,
+                            zIndex: layer.zIndex,
+                            opacity: isDimmed ? 0.35 : 1,
+                            imageRendering: zoom >= 3 ? 'pixelated' : 'auto',
+                            filter:
+                              viewMode === 'matte'
+                                ? 'brightness(0) invert(1)'
+                                : 'drop-shadow(0 4px 12px rgba(0,0,0,0.22))',
+                          }}
+                          className="absolute object-fill pointer-events-none transition-opacity"
+                        />
+                      );
+                    })}
+                </div>
+              )}
+
+              {/* Precision Composition & Pixel Grid Overlay */}
+              {showGrid && (
+                <div
+                  data-testid="canvas-grid-overlay"
+                  aria-hidden="true"
+                  style={{
+                    backgroundImage: `
+                      linear-gradient(to right, rgba(249, 115, 22, 0.24) 1px, transparent 1px),
+                      linear-gradient(to bottom, rgba(249, 115, 22, 0.24) 1px, transparent 1px),
+                      linear-gradient(to right, rgba(255, 255, 255, 0.14) 1px, transparent 1px),
+                      linear-gradient(to bottom, rgba(255, 255, 255, 0.14) 1px, transparent 1px)
+                    `,
+                    backgroundSize: '33.3333% 33.3333%, 33.3333% 33.3333%, 10% 10%, 10% 10%',
+                  }}
+                  className="absolute inset-0 pointer-events-none z-30"
+                />
+              )}
+
+              {/* Bounding Box Overlays */}
+              {showBounds &&
+                sortedLayers.map((layer) => {
+                  if (!layer.visible) return null;
                   const leftPct = (layer.bbox.x / sourceAsset.width) * 100;
                   const topPct = (layer.bbox.y / sourceAsset.height) * 100;
                   const widthPct = (layer.bbox.width / sourceAsset.width) * 100;
                   const heightPct = (layer.bbox.height / sourceAsset.height) * 100;
-                  const isDimmed =
-                    toolMode === 'eraser' &&
-                    dimOtherLayers &&
-                    selectedLayerId !== null &&
-                    layer.id !== selectedLayerId;
-                  return (
-                    <img
-                      key={layer.id}
-                      src={layer.previewDataUrl}
-                      alt={layer.name}
-                      draggable={false}
-                      style={{
-                        left: `${leftPct}%`,
-                        top: `${topPct}%`,
-                        width: `${widthPct}%`,
-                        height: `${heightPct}%`,
-                        zIndex: layer.zIndex,
-                        opacity: isDimmed ? 0.35 : 1,
-                        filter:
-                          viewMode === 'matte'
-                            ? 'brightness(0) invert(1)'
-                            : 'drop-shadow(0 4px 12px rgba(0,0,0,0.22))',
-                      }}
-                      className="absolute object-fill pointer-events-none transition-opacity"
-                    />
-                  );
-                })}
-            </div>
-          )}
-
-          {/* Bounding Box Overlays */}
-          {sortedLayers.map((layer) => {
-            if (!layer.visible) return null;
-            const leftPct = (layer.bbox.x / sourceAsset.width) * 100;
-            const topPct = (layer.bbox.y / sourceAsset.height) * 100;
-            const widthPct = (layer.bbox.width / sourceAsset.width) * 100;
-            const heightPct = (layer.bbox.height / sourceAsset.height) * 100;
-            const isSelected = layer.id === selectedLayerId;
-            const isHovered = layer.id === hoveredLayerId;
-            const color = CATEGORY_COLORS[layer.category];
+                  const isSelected = layer.id === selectedLayerId;
+                  const isHovered = layer.id === hoveredLayerId;
+                  const color = CATEGORY_COLORS[layer.category];
 
             return (
               <div
@@ -1513,6 +1804,237 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               </div>
             </div>
           )}
+            </div>
+          </div>
+        </div>
+
+        {/* Floating Bottom-Left Live Pixel Coordinate & Selection Readout */}
+        {(livePointerCoords || selectedLayer) && (
+          <div className="absolute bottom-3 left-3 z-40 pointer-events-none flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/90 dark:bg-[#0E1014]/90 backdrop-blur-md border border-zinc-200 dark:border-white/[0.08] text-[11px] font-mono text-zinc-600 dark:text-zinc-300 shadow-lg tabular-nums">
+            {livePointerCoords && (
+              <span>
+                X:{livePointerCoords.x} Y:{livePointerCoords.y}
+              </span>
+            )}
+            {livePointerCoords && selectedLayer && (
+              <span className="text-zinc-400 dark:text-zinc-600" aria-hidden="true">
+                ·
+              </span>
+            )}
+            {selectedLayer && (
+              <span className="text-orange-600 dark:text-orange-400">
+                {selectedLayer.bbox.width}×{selectedLayer.bbox.height}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Floating Bottom-Right Navigator Minimap + Modern Zoom & Overlay Controls Dock */}
+        <div className="absolute bottom-3 right-3 z-40 flex flex-col items-end gap-2">
+          {overflowsViewport && (
+            showMinimap ? (
+              <div
+                data-testid="canvas-navigator-minimap"
+                className="p-1.5 rounded-xl bg-white/95 dark:bg-[#0E1014]/95 backdrop-blur-md border border-zinc-200 dark:border-white/[0.1] shadow-2xl space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2 px-0.5 text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                  <span>Navigator</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowMinimap(false)}
+                    aria-label="Hide navigator minimap"
+                    className="text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+                  >
+                    Hide
+                  </button>
+                </div>
+                <div
+                  ref={minimapRef}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    setIsMinimapDragging(true);
+                    jumpScrollFromMinimap(e.clientX, e.clientY);
+                  }}
+                  style={{
+                    width: 136,
+                    aspectRatio: `${sourceAsset.width} / ${sourceAsset.height}`,
+                  }}
+                  className="relative rounded overflow-hidden border border-zinc-200 dark:border-white/[0.08] bg-zinc-900 cursor-crosshair select-none"
+                >
+                  <img
+                    src={sourceAsset.url}
+                    alt="Navigator overview"
+                    draggable={false}
+                    className="w-full h-full object-fill opacity-75 pointer-events-none"
+                  />
+                  {viewportMetrics.scrollWidth > 0 && viewportMetrics.scrollHeight > 0 && (
+                    <div
+                      style={{
+                        left: `${(viewportMetrics.scrollLeft / viewportMetrics.scrollWidth) * 100}%`,
+                        top: `${(viewportMetrics.scrollTop / viewportMetrics.scrollHeight) * 100}%`,
+                        width: `${Math.min(100, (viewportMetrics.clientWidth / viewportMetrics.scrollWidth) * 100)}%`,
+                        height: `${Math.min(100, (viewportMetrics.clientHeight / viewportMetrics.scrollHeight) * 100)}%`,
+                      }}
+                      className="absolute border-[1.5px] border-orange-400 bg-orange-500/20 pointer-events-none"
+                    />
+                  )}
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowMinimap(true)}
+                aria-label="Show navigator minimap"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/95 dark:bg-[#0E1014]/95 backdrop-blur-md border border-zinc-200 dark:border-white/[0.1] text-[11px] font-medium text-zinc-700 dark:text-zinc-200 shadow-lg cursor-pointer"
+              >
+                <MapIcon className="w-3.5 h-3.5 text-orange-500" />
+                <span>Navigator</span>
+              </button>
+            )
+          )}
+
+          {/* Compact Canvas View & Zoom Controls Dock */}
+          <div
+            ref={zoomMenuRef}
+            className="relative flex items-center gap-1 px-1.5 py-1 rounded-xl bg-white/95 dark:bg-[#0E1014]/95 backdrop-blur-md border border-zinc-200 dark:border-white/[0.1] shadow-2xl"
+          >
+            <button
+              type="button"
+              onClick={() => setShowGrid((g) => !g)}
+              aria-label="Toggle canvas grid"
+              aria-pressed={showGrid}
+              title="Toggle Grid (G)"
+              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                showGrid
+                  ? 'bg-orange-500/15 text-orange-600 dark:text-orange-400'
+                  : 'text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              <Grid3x3 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBounds((b) => !b)}
+              aria-label="Toggle layer bounds"
+              aria-pressed={showBounds}
+              title="Show / Hide Layer Outlines (O)"
+              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                showBounds
+                  ? 'bg-zinc-200/80 dark:bg-white/[0.1] text-zinc-900 dark:text-white'
+                  : 'text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              <Scan className="w-3.5 h-3.5" />
+            </button>
+
+            <div
+              className="h-4 w-px bg-zinc-200 dark:bg-white/[0.08] mx-0.5"
+              aria-hidden="true"
+            />
+
+            <button
+              type="button"
+              onClick={() => applyAnchoredZoom(stepZoom(zoom, 'out'))}
+              aria-label="Zoom out"
+              title="Zoom Out (-)"
+              className="p-1.5 text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.06] rounded-lg transition-colors cursor-pointer"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoomMenuOpen((o) => !o)}
+              aria-label="Zoom presets"
+              aria-expanded={zoomMenuOpen}
+              aria-haspopup="menu"
+              title="Zoom presets & Fit options"
+              className="flex items-center gap-1 px-2 py-1 rounded-lg font-mono text-[11px] font-medium text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.06] tabular-nums cursor-pointer"
+            >
+              <span>{Math.round(zoom * 100)}%</span>
+              <ChevronDown className="w-3 h-3 text-zinc-400" />
+            </button>
+            <button
+              type="button"
+              onClick={() => applyAnchoredZoom(stepZoom(zoom, 'in'))}
+              aria-label="Zoom in"
+              title="Zoom In (+)"
+              className="p-1.5 text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.06] rounded-lg transition-colors cursor-pointer"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleFitToScreen}
+              aria-label="Fit canvas to screen"
+              title="Fit to screen (F)"
+              className="p-1.5 text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.06] rounded-lg transition-colors cursor-pointer"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!selectedLayer}
+              onClick={handleZoomToSelection}
+              aria-label="Zoom to selected layer"
+              title="Zoom to Selection (Shift+2)"
+              className="p-1.5 text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100 disabled:opacity-35 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.06] rounded-lg transition-colors cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Focus className="w-3.5 h-3.5" />
+            </button>
+
+            {zoomMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Zoom presets menu"
+                className="absolute right-0 bottom-full mb-2 w-48 py-1 rounded-xl bg-white dark:bg-[#13161D] border border-zinc-200 dark:border-white/[0.1] shadow-2xl z-[80] text-xs"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    handleFitToScreen();
+                    setZoomMenuOpen(false);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                >
+                  <span>Fit to Screen</span>
+                  <kbd className="text-[10px] font-mono text-zinc-400">F</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!selectedLayer}
+                  onClick={() => {
+                    handleZoomToSelection();
+                    setZoomMenuOpen(false);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <span>Zoom to Selection</span>
+                  <kbd className="text-[10px] font-mono text-zinc-400">⇧2</kbd>
+                </button>
+                <div className="my-1 border-t border-zinc-200 dark:border-white/[0.07]" />
+                {ZOOM_PRESETS.map((preset) => {
+                  const isActive = Math.abs(zoom - preset) < 0.02;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        applyAnchoredZoom(preset);
+                        setZoomMenuOpen(false);
+                      }}
+                      className="w-full px-3 py-1 flex items-center justify-between text-left font-mono text-[11px] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                    >
+                      <span>{Math.round(preset * 100)}%</span>
+                      {isActive && <Check className="w-3 h-3 text-orange-500" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>
