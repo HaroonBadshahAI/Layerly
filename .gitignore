@@ -1,8 +1,14 @@
 node_modules/
 build/
 dist/
+.next/
 coverage/
+.cache/
+.aistudio/
+.playwright-cli/
+*.onnx
 .DS_Store
 *.log
 .env*
 !.env.example
+

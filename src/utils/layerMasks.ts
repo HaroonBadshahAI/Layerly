@@ -531,7 +531,11 @@ export function computeSmartBrushSelection(params: {
           refG,
           refB
         );
-        if ((edgeMap[pos] < edgeStopThreshold * 1.4 && dRef <= tolSq * 1.35) || (dx === 0 && dy === 0)) {
+        if (
+          mode === 'subtract' ||
+          (edgeMap[pos] < edgeStopThreshold * 1.4 && dRef <= tolSq * 1.35) ||
+          (dx === 0 && dy === 0)
+        ) {
           strokeMask[pos] = 1;
           if (visited[pos] === 0) {
             visited[pos] = 1;

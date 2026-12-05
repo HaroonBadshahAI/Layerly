@@ -349,7 +349,10 @@ function estimateCornerRadius(
     }
   }
   const inset = Math.max(0, leftEdgeAtTop - leftEdgeAtMid);
-  if (inset <= 3) return 8;
+  if (shape === 'rectangle' || shape === 'square') {
+    return inset <= 2 ? 0 : Math.min(Math.round(Math.min(width, height) / 2), inset * 2);
+  }
+  if (inset <= 3) return shape === 'rounded-rectangle' || shape === 'rounded-square' ? 14 : 8;
   return Math.min(Math.round(Math.min(width, height) / 2), inset * 2);
 }
 
@@ -405,7 +408,9 @@ export function analyzeLayersToCodeSpec(
 
     const isGeometric =
       layer.shape === 'rectangle' ||
+      layer.shape === 'rounded-rectangle' ||
       layer.shape === 'square' ||
+      layer.shape === 'rounded-square' ||
       layer.shape === 'circle' ||
       layer.shape === 'pill';
 

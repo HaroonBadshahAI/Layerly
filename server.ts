@@ -15,6 +15,14 @@ import {
   parseFfmpegProgressFrame,
   unpackBinaryFrameBatch,
 } from './src/utils/videoExportHelpers';
+import {
+  refineLayerWithLocalVision,
+  scanLayersWithLocalVision,
+  scanShapesWithLocalVision,
+  segmentBoxWithLocalVision,
+  smartSelectWithLocalVision,
+} from './src/server/localVisionEngine';
+import type { NormalizedBox, ScanFilterMode } from './src/types/layers';
 
 const execFileAsync = promisify(execFile);
 
@@ -88,10 +96,111 @@ async function startServer() {
   app.use(express.json({ limit: '100mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, aiConfigured: Boolean(process.env.GEMINI_API_KEY) });
+    res.json({
+      ok: true,
+      localVisionReady: true,
+      aiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
   });
 
-  // 1. AI Auto-Scan: Detects UI elements, geometric shapes, and objects with normalized [0..1000] boxes
+  // 0. Free Open-Source Local Vision Endpoints (OpenCV 5 WASM + DETR + SlimSAM, zero paid API keys)
+  app.post('/api/vision/scan-layers', async (req, res) => {
+    try {
+      const { imageDataUrl, filterMode = 'all' } = req.body as {
+        imageDataUrl?: string;
+        filterMode?: ScanFilterMode;
+      };
+      if (!imageDataUrl) {
+        return res.status(400).json({ error: 'Missing imageDataUrl in request body.' });
+      }
+      const result = await scanLayersWithLocalVision(imageDataUrl, filterMode);
+      res.json(result);
+    } catch (error) {
+      console.error('Local vision scan error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Local vision scan failed.',
+      });
+    }
+  });
+
+  app.post('/api/vision/scan-shapes', async (req, res) => {
+    try {
+      const { imageDataUrl, filterMode = 'all' } = req.body as {
+        imageDataUrl?: string;
+        filterMode?: ScanFilterMode;
+      };
+      if (!imageDataUrl) {
+        return res.status(400).json({ error: 'Missing imageDataUrl in request body.' });
+      }
+      const result = await scanShapesWithLocalVision(imageDataUrl, filterMode);
+      res.json(result);
+    } catch (error) {
+      console.error('Local OpenCV shape scan error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Local shape scan failed.',
+      });
+    }
+  });
+
+  app.post('/api/vision/smart-select', async (req, res) => {
+    try {
+      const { imageDataUrl, xNorm, yNorm } = req.body as {
+        imageDataUrl?: string;
+        xNorm?: number;
+        yNorm?: number;
+      };
+      if (!imageDataUrl || typeof xNorm !== 'number' || typeof yNorm !== 'number') {
+        return res.status(400).json({ error: 'Missing imageDataUrl, xNorm, or yNorm.' });
+      }
+      const selection = await smartSelectWithLocalVision(imageDataUrl, xNorm, yNorm);
+      res.json({ selection });
+    } catch (error) {
+      console.error('Local vision smart-select error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Smart select segmentation failed.',
+      });
+    }
+  });
+
+  app.post('/api/vision/segment-box', async (req, res) => {
+    try {
+      const { imageDataUrl, boxNorm } = req.body as {
+        imageDataUrl?: string;
+        boxNorm?: NormalizedBox;
+      };
+      if (!imageDataUrl || !boxNorm) {
+        return res.status(400).json({ error: 'Missing imageDataUrl or boxNorm.' });
+      }
+      const segment = await segmentBoxWithLocalVision(imageDataUrl, boxNorm);
+      res.json({ segment });
+    } catch (error) {
+      console.error('Local vision box-segment error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Box crop segmentation failed.',
+      });
+    }
+  });
+
+  app.post('/api/vision/refine-layer', async (req, res) => {
+    try {
+      const { cropDataUrl, layerName } = req.body as {
+        cropDataUrl?: string;
+        layerName?: string;
+      };
+      if (!cropDataUrl) {
+        return res.status(400).json({ error: 'Missing cropDataUrl.' });
+      }
+      const refinement = await refineLayerWithLocalVision(cropDataUrl, layerName ?? 'Layer');
+      res.json({ refinement });
+    } catch (error) {
+      console.error('Local vision refine error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Layer matte refine failed.',
+      });
+    }
+  });
+
+  // 1. Optional Gemini Auto-Scan fallback: Detects UI elements, geometric shapes, and objects
   app.post('/api/ai/scan-layers', async (req, res) => {
     try {
       const { imageDataUrl, filterMode = 'all' } = req.body as {

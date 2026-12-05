@@ -31,10 +31,15 @@ import {
   type LoadedSourceCanvas,
 } from './utils/canvasProcessor';
 import {
+  applyTransparentCleanup,
   classifyGeometry,
   findDuplicateCroppedLayer,
   type DetectedRegion,
 } from './utils/segmentation';
+import {
+  computeColorSelectMask,
+  rasterizeFreehandPolygonMask,
+} from './utils/manualSelection';
 import {
   computeEraserTransferMasks,
   computeInsertZOrderForOuterLayer,
@@ -44,8 +49,9 @@ import {
   maskRegionsEqual,
   mergeMaskRegions,
 } from './utils/layerMasks';
-import { LayerPreviewCache, urlToBase64DataUrl } from './utils/previewCache';
+import { LayerPreviewCache } from './utils/previewCache';
 import { segmentationWorkerClient } from './utils/workerSegmentation';
+import { scaleVisionBoxAndMask } from './utils/visionFusion';
 import {
   clearWorkspaceFromIdb,
   createSavedProjectEntry,
@@ -68,7 +74,11 @@ import {
 } from './utils/videoExportHelpers';
 import { sanitizeLayerFilename } from './utils/remotionCodegen';
 import { computeAlignBox, type AlignOperation } from './utils/canvasGuides';
-import { buildMergedLayerRecord, duplicateLayerRecord } from './utils/layerOps';
+import {
+  buildMergedLayerRecord,
+  duplicateLayerRecord,
+  reorderLayersByDrop,
+} from './utils/layerOps';
 import { useStudioHistory } from './hooks/useStudioHistory';
 import { LeftToolRail } from './components/LeftToolRail';
 import { CanvasWorkspace, type CanvasToolMode } from './components/CanvasWorkspace';
@@ -206,17 +216,79 @@ const INITIAL_COMP_CONFIG: CompositionConfig = {
   staggerFrames: 6,
 };
 
-function createResizedDataUrl(source: LoadedSourceCanvas, maxDim = 1024): string {
+const visionSnapshotCache = new WeakMap<
+  LoadedSourceCanvas,
+  { dataUrl: string; width: number; height: number }
+>();
+
+function getVisionSnapshot(
+  source: LoadedSourceCanvas,
+  maxDim = 1024
+): { dataUrl: string; width: number; height: number } {
+  const cached = visionSnapshotCache.get(source);
+  if (cached) return cached;
   const scale = Math.min(1, maxDim / Math.max(source.width, source.height));
   const w = Math.max(1, Math.round(source.width * scale));
   const h = Math.max(1, Math.round(source.height * scale));
+  let dataUrl: string;
+  if (w === source.width && h === source.height) {
+    dataUrl = source.canvas.toDataURL('image/png');
+  } else {
+    const tmp = document.createElement('canvas');
+    tmp.width = w;
+    tmp.height = h;
+    const ctx = tmp.getContext('2d');
+    if (!ctx) {
+      dataUrl = source.canvas.toDataURL('image/png');
+    } else {
+      ctx.drawImage(source.canvas, 0, 0, w, h);
+      dataUrl = tmp.toDataURL('image/png');
+    }
+  }
+  const entry = { dataUrl, width: w, height: h };
+  visionSnapshotCache.set(source, entry);
+  return entry;
+}
+
+function createResizedDataUrl(source: LoadedSourceCanvas, maxDim = 1024): string {
+  return getVisionSnapshot(source, maxDim).dataUrl;
+}
+
+function createSourceCropPngDataUrl(
+  source: LoadedSourceCanvas,
+  bbox: PixelBox,
+  maxDim = 840
+): { dataUrl: string; width: number; height: number } {
+  const sx = Math.max(0, Math.min(source.width - 1, Math.round(bbox.x)));
+  const sy = Math.max(0, Math.min(source.height - 1, Math.round(bbox.y)));
+  const sw = Math.max(1, Math.min(source.width - sx, Math.round(bbox.width)));
+  const sh = Math.max(1, Math.min(source.height - sy, Math.round(bbox.height)));
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const dw = Math.max(1, Math.round(sw * scale));
+  const dh = Math.max(1, Math.round(sh * scale));
   const tmp = document.createElement('canvas');
-  tmp.width = w;
-  tmp.height = h;
+  tmp.width = dw;
+  tmp.height = dh;
   const ctx = tmp.getContext('2d');
-  if (!ctx) return source.canvas.toDataURL('image/png');
-  ctx.drawImage(source.canvas, 0, 0, w, h);
-  return tmp.toDataURL('image/jpeg', 0.88);
+  if (!ctx) {
+    return { dataUrl: source.canvas.toDataURL('image/png'), width: sw, height: sh };
+  }
+  ctx.drawImage(source.canvas, sx, sy, sw, sh, 0, 0, dw, dh);
+  return { dataUrl: tmp.toDataURL('image/png'), width: dw, height: dh };
+}
+
+interface VisionLayerResponseItem {
+  name: string;
+  category: ExtractedLayer['category'];
+  shape: ExtractedLayer['shape'];
+  bbox: PixelBox;
+  zIndex: number;
+  preset: MotionConfig['preset'];
+  confidence?: number;
+  selectionMask?: LayerMaskRegion;
+  isMultiColorObject?: boolean;
+  punchInteriorHoles?: boolean;
+  preserveEnclosedChildren?: boolean;
 }
 
 let layerCounter = 1;
@@ -313,10 +385,17 @@ export default function App() {
   const [isGeneratingAiCode, setIsGeneratingAiCode] = useState(false);
   const [selectedLayerIds, setSelectedLayerIds] = useState<string[]>([]);
   const [savedProjects, setSavedProjects] = useState<SavedProjectSummary[]>([]);
+  const [brushSavedLayerName, setBrushSavedLayerName] = useState<string | null>(null);
+  const [eraserUnsavedCount, setEraserUnsavedCount] = useState<number>(0);
+  const [eraserSavedLayerName, setEraserSavedLayerName] = useState<string | null>(null);
+  const eraserLastLayerNameRef = useRef<string | null>(null);
+  const eraserBaseSnapshotRef = useRef<StudioSnapshot | null>(null);
 
   const handleHistoryJump = useCallback(() => {
     dragBaseSnapshotRef.current = null;
     draggingLayerIdRef.current = null;
+    setBrushSavedLayerName(null);
+    setEraserSavedLayerName(null);
     setRefinementNote(null);
     setInfoBanner(null);
   }, []);
@@ -373,7 +452,7 @@ export default function App() {
     setSelectedLayerIds((prev) => {
       const filtered = prev.filter((id) => validSet.has(id));
       if (selectedLayerId && validSet.has(selectedLayerId) && !filtered.includes(selectedLayerId)) {
-        return filtered.length === 0 ? [selectedLayerId] : [selectedLayerId, ...filtered];
+        return filtered.length <= 1 ? [selectedLayerId] : [selectedLayerId, ...filtered];
       }
       if (!selectedLayerId && filtered.length > 0 && filtered.length === prev.length) {
         return filtered;
@@ -669,52 +748,135 @@ export default function App() {
             activeSelectionMask: null,
           });
         } else {
-          // Run shape & object scan off the main thread for custom uploaded images
-          const detected = await segmentationWorkerClient.scanShapes(sampleId, loaded, 38);
+          // Run Free Local Vision (OpenCV 5 + DETR + SlimSAM) auto-scan on custom uploaded images
+          setProcessingLabel('Scanning UI elements, shapes & objects (OpenCV 5 + SAM)...');
+          let scannedFromVision = false;
           let workingScanned: PersistedLayer[] = [];
-          for (let idx = 0; idx < detected.length; idx++) {
-            const reg = detected[idx];
-            const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
-            const enclosingParent = findEnclosingParentLayer(reg.bbox, workingScanned);
-            const baseLabel =
-              reg.label ??
-              (isObj
-                ? `Object (${reg.shape})`
-                : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)} Layer`);
-            const created = buildLayerFromSpec(
-              loaded,
-              {
-                name: `${baseLabel} ${idx + 1}`,
-                category: reg.category,
-                shape: reg.shape,
-                bbox: reg.bbox,
-                zIndex: idx + 1,
-                preset:
-                  reg.shape === 'circle' || reg.shape === 'pill'
-                    ? 'pop-spring'
-                    : isObj
-                    ? 'scale-fade'
-                    : 'slide-up',
-                sourceMethod: 'shape-scan',
-                parentLayerId: enclosingParent?.id ?? null,
-                erasedMask: reg.erasedMask,
-                cleanup: {
-                  seedPoint: reg.seedPoint,
-                  punchInteriorHoles: false,
-                  preserveEnclosedChildren: true,
-                  preserveMultiColorObject: isObj,
-                },
-              },
-              idx * 6
-            );
-            const { updatedExisting, finalLayer } = applyOuterLayerExclusionAndHierarchy(
-              loaded,
-              workingScanned,
-              created,
-              enclosingParent
-            );
-            workingScanned = [...updatedExisting, finalLayer];
+
+          try {
+            const snap = getVisionSnapshot(loaded, 1024);
+            const res = await fetch('/api/vision/scan-layers', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ imageDataUrl: snap.dataUrl, filterMode: 'all' }),
+            });
+            if (res.ok) {
+              const payload = (await res.json()) as {
+                width?: number;
+                height?: number;
+                layers?: VisionLayerResponseItem[];
+              };
+              const vW = payload.width ?? snap.width;
+              const vH = payload.height ?? snap.height;
+              const items = [...(payload.layers ?? [])].sort(
+                (a, b) => b.bbox.width * b.bbox.height - a.bbox.width * a.bbox.height
+              );
+              if (items.length > 0) {
+                scannedFromVision = true;
+                for (let idx = 0; idx < items.length; idx++) {
+                  const item = items[idx];
+                  const rescaled = scaleVisionBoxAndMask(
+                    item.bbox,
+                    item.selectionMask,
+                    vW,
+                    vH,
+                    loaded.width,
+                    loaded.height
+                  );
+                  const bbox = rescaled.bbox;
+                  if (findDuplicateCroppedLayer(bbox, workingScanned as ExtractedLayer[])) {
+                    continue;
+                  }
+                  const enclosingParent = findEnclosingParentLayer(bbox, workingScanned);
+                  const isObj =
+                    item.category === 'object' || Boolean(item.isMultiColorObject);
+                  const erasedMask = rescaled.selectionMask
+                    ? undefined
+                    : computeBoxExternalIntruderMask(loaded, bbox);
+                  const created = buildLayerFromSpec(
+                    loaded,
+                    {
+                      name: item.name,
+                      category: item.category,
+                      shape: item.shape,
+                      bbox,
+                      zIndex: idx + 1,
+                      preset: item.preset,
+                      sourceMethod: 'ai-scan',
+                      confidence: item.confidence ?? 0.94,
+                      parentLayerId: enclosingParent?.id ?? null,
+                      selectionMask: rescaled.selectionMask,
+                      erasedMask,
+                      cleanup: {
+                        punchInteriorHoles: item.punchInteriorHoles ?? false,
+                        preserveEnclosedChildren: item.preserveEnclosedChildren ?? true,
+                        preserveMultiColorObject: isObj,
+                      },
+                    },
+                    idx * 6
+                  );
+                  const { updatedExisting, finalLayer } =
+                    applyOuterLayerExclusionAndHierarchy(
+                      loaded,
+                      workingScanned,
+                      created,
+                      enclosingParent
+                    );
+                  workingScanned = [...updatedExisting, finalLayer];
+                }
+              }
+            }
+          } catch {
+            // Fall through to local worker scan if server route unavailable
           }
+
+          if (!scannedFromVision) {
+            const detected = await segmentationWorkerClient.scanShapes(sampleId, loaded, 38);
+            for (let idx = 0; idx < detected.length; idx++) {
+              const reg = detected[idx];
+              const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
+              const enclosingParent = findEnclosingParentLayer(reg.bbox, workingScanned);
+              const baseLabel =
+                reg.label ??
+                (isObj
+                  ? `Object (${reg.shape})`
+                  : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)} Layer`);
+              const created = buildLayerFromSpec(
+                loaded,
+                {
+                  name: `${baseLabel} ${idx + 1}`,
+                  category: reg.category,
+                  shape: reg.shape,
+                  bbox: reg.bbox,
+                  zIndex: idx + 1,
+                  preset:
+                    reg.shape === 'circle' || reg.shape === 'pill'
+                      ? 'pop-spring'
+                      : isObj
+                      ? 'scale-fade'
+                      : 'slide-up',
+                  sourceMethod: 'shape-scan',
+                  parentLayerId: enclosingParent?.id ?? null,
+                  erasedMask: reg.erasedMask,
+                  cleanup: {
+                    seedPoint: reg.seedPoint,
+                    punchInteriorHoles: false,
+                    preserveEnclosedChildren: true,
+                    preserveMultiColorObject: isObj,
+                  },
+                },
+                idx * 6
+              );
+              const { updatedExisting, finalLayer } = applyOuterLayerExclusionAndHierarchy(
+                loaded,
+                workingScanned,
+                created,
+                enclosingParent
+              );
+              workingScanned = [...updatedExisting, finalLayer];
+            }
+          }
+
           resetStudioSnapshot({
             layers: workingScanned,
             selectedLayerId: workingScanned[0]?.id ?? null,
@@ -845,6 +1007,30 @@ export default function App() {
     };
   }, [activeSampleId, sourceAsset, present, codeTheme, codeFormat]);
 
+  const flushWorkspaceSave = useCallback(
+    async (snapOverride?: StudioSnapshot) => {
+      const asset = sourceAssetRef.current;
+      if (!asset) return;
+      const snap = snapOverride ?? historyRef.current.present;
+      const record = serializeWorkspaceRecord({
+        activeSampleId,
+        sourceName: asset.name,
+        sourceWidth: asset.width,
+        sourceHeight: asset.height,
+        sourceUrl: asset.url.startsWith('blob:') ? undefined : asset.url,
+        sourceBlob: sourceBlobRef.current,
+        layers: snap.layers,
+        selectedLayerId: snap.selectedLayerId,
+        compConfig: snap.compConfig,
+        activeSelectionMask: snap.activeSelectionMask,
+        codeTheme,
+        codeFormat,
+      });
+      await saveWorkspaceToIdb(record);
+    },
+    [activeSampleId, codeFormat, codeTheme, historyRef]
+  );
+
   const handleResetDefaultSource = () => {
     setActiveSampleId('google-stitch-thumbnail');
     void clearWorkspaceFromIdb();
@@ -870,18 +1056,6 @@ export default function App() {
     setErrorBanner(null);
     setInfoBanner(null);
 
-    const detected: DetectedRegion[] = await segmentationWorkerClient.scanShapes(
-      asset.id,
-      loaded,
-      38
-    );
-    if (sourceAssetRef.current?.id !== asset.id) return;
-
-    const filtered =
-      scanFilter === 'all'
-        ? detected
-        : detected.filter((r) => r.category === scanFilter);
-
     const current = historyRef.current.present.layers;
     let workingLayers: PersistedLayer[] = [...current];
     let maxZ = workingLayers.reduce((m, l) => Math.max(m, l.zIndex), 0);
@@ -889,57 +1063,159 @@ export default function App() {
     let firstExisting: PersistedLayer | null = null;
     let skipped = 0;
 
-    for (const reg of filtered) {
-      const dup = findDuplicateCroppedLayer(reg.bbox, workingLayers as ExtractedLayer[]);
-      if (dup) {
-        skipped += 1;
-        if (!firstExisting) firstExisting = dup;
-        continue;
-      }
+    // Try fast OpenCV 5 Shape, Corner Radius, Star, Triangle & UI scan first
+    let usedOpenCvServer = false;
+    try {
+      const snap = getVisionSnapshot(loaded, 1024);
+      const res = await fetch('/api/vision/scan-shapes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageDataUrl: snap.dataUrl, filterMode: scanFilter }),
+      });
+      if (res.ok && sourceAssetRef.current?.id === asset.id) {
+        const payload = (await res.json()) as {
+          width?: number;
+          height?: number;
+          layers?: VisionLayerResponseItem[];
+        };
+        const items = [...(payload.layers ?? [])].sort(
+          (a, b) => b.bbox.width * b.bbox.height - a.bbox.width * a.bbox.height
+        );
+        if (items.length > 0) {
+          usedOpenCvServer = true;
+          const vW = payload.width ?? snap.width;
+          const vH = payload.height ?? snap.height;
 
-      maxZ += 1;
-      const idx = workingLayers.length;
-      const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
-      const enclosingParent = findEnclosingParentLayer(reg.bbox, workingLayers);
-      const baseLabel =
-        reg.label ??
-        (isObj
-          ? `Object (${reg.shape})`
-          : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)}`);
-      const created = buildLayerFromSpec(
+          for (const item of items) {
+            const rescaled = scaleVisionBoxAndMask(
+              item.bbox,
+              item.selectionMask,
+              vW,
+              vH,
+              loaded.width,
+              loaded.height
+            );
+            const bbox = rescaled.bbox;
+            const dup = findDuplicateCroppedLayer(bbox, workingLayers as ExtractedLayer[]);
+            if (dup) {
+              skipped += 1;
+              if (!firstExisting) firstExisting = dup;
+              continue;
+            }
+
+            maxZ += 1;
+            const idx = workingLayers.length;
+            const isObj = item.category === 'object' || Boolean(item.isMultiColorObject);
+            const enclosingParent = findEnclosingParentLayer(bbox, workingLayers);
+            const erasedMask = rescaled.selectionMask
+              ? undefined
+              : computeBoxExternalIntruderMask(loaded, bbox);
+
+            const created = buildLayerFromSpec(
+              loaded,
+              {
+                name: item.name,
+                category: item.category,
+                shape: item.shape,
+                bbox,
+                zIndex: maxZ,
+                preset: item.preset,
+                sourceMethod: 'shape-scan',
+                confidence: item.confidence ?? 0.92,
+                parentLayerId: enclosingParent?.id ?? null,
+                selectionMask: rescaled.selectionMask,
+                erasedMask,
+                cleanup: {
+                  punchInteriorHoles: item.punchInteriorHoles ?? false,
+                  preserveEnclosedChildren: item.preserveEnclosedChildren ?? true,
+                  preserveMultiColorObject: isObj,
+                },
+              },
+              idx * compConfig.staggerFrames
+            );
+            const { updatedExisting, finalLayer } = applyOuterLayerExclusionAndHierarchy(
+              loaded,
+              workingLayers,
+              created,
+              enclosingParent
+            );
+            workingLayers = [...updatedExisting, finalLayer];
+            createdIds.push(finalLayer.id);
+          }
+        }
+      }
+    } catch {
+      // Fall back to worker scanShapes if server route is unavailable
+    }
+
+    if (!usedOpenCvServer) {
+      const detected: DetectedRegion[] = await segmentationWorkerClient.scanShapes(
+        asset.id,
         loaded,
-        {
-          name: `${baseLabel} ${idx + 1}`,
-          category: reg.category,
-          shape: reg.shape,
-          bbox: reg.bbox,
-          zIndex: maxZ,
-          preset:
-            reg.shape === 'circle' || reg.shape === 'pill'
-              ? 'pop-spring'
-              : isObj
-              ? 'scale-fade'
-              : 'slide-up',
-          sourceMethod: 'shape-scan',
-          parentLayerId: enclosingParent?.id ?? null,
-          erasedMask: reg.erasedMask,
-          cleanup: {
-            seedPoint: reg.seedPoint,
-            punchInteriorHoles: false,
-            preserveEnclosedChildren: true,
-            preserveMultiColorObject: isObj,
+        38
+      );
+      if (sourceAssetRef.current?.id !== asset.id) return;
+
+      const filtered =
+        scanFilter === 'all'
+          ? detected
+          : detected.filter((r) => r.category === scanFilter);
+
+      for (const reg of filtered) {
+        const dup = findDuplicateCroppedLayer(reg.bbox, workingLayers as ExtractedLayer[]);
+        if (dup) {
+          skipped += 1;
+          if (!firstExisting) firstExisting = dup;
+          continue;
+        }
+
+        maxZ += 1;
+        const idx = workingLayers.length;
+        const isObj = reg.category === 'object' || Boolean(reg.isMultiColorObject);
+        const enclosingParent = findEnclosingParentLayer(reg.bbox, workingLayers);
+        const baseLabel =
+          reg.label ??
+          (isObj
+            ? `Object (${reg.shape})`
+            : `${reg.shape.charAt(0).toUpperCase() + reg.shape.slice(1)}`);
+        const created = buildLayerFromSpec(
+          loaded,
+          {
+            name: `${baseLabel} ${idx + 1}`,
+            category: reg.category,
+            shape: reg.shape,
+            bbox: reg.bbox,
+            zIndex: maxZ,
+            preset:
+              reg.shape === 'circle' ||
+              reg.shape === 'pill' ||
+              reg.shape === 'star' ||
+              reg.shape === 'triangle'
+                ? 'pop-spring'
+                : isObj
+                ? 'scale-fade'
+                : 'slide-up',
+            sourceMethod: 'shape-scan',
+            parentLayerId: enclosingParent?.id ?? null,
+            erasedMask: reg.erasedMask,
+            cleanup: {
+              seedPoint: reg.seedPoint,
+              punchInteriorHoles: false,
+              preserveEnclosedChildren: true,
+              preserveMultiColorObject: isObj,
+            },
           },
-        },
-        idx * compConfig.staggerFrames
-      );
-      const { updatedExisting, finalLayer } = applyOuterLayerExclusionAndHierarchy(
-        loaded,
-        workingLayers,
-        created,
-        enclosingParent
-      );
-      workingLayers = [...updatedExisting, finalLayer];
-      createdIds.push(finalLayer.id);
+          idx * compConfig.staggerFrames
+        );
+        const { updatedExisting, finalLayer } = applyOuterLayerExclusionAndHierarchy(
+          loaded,
+          workingLayers,
+          created,
+          enclosingParent
+        );
+        workingLayers = [...updatedExisting, finalLayer];
+        createdIds.push(finalLayer.id);
+      }
     }
 
     if (createdIds.length === 0) {
@@ -957,7 +1233,7 @@ export default function App() {
     }));
     if (skipped > 0) {
       setInfoBanner(
-        `Added ${createdIds.length} new layer(s) (big objects first); skipped ${skipped} already-cropped element(s).`
+        `Added ${createdIds.length} new layer(s); skipped ${skipped} already-cropped element(s).`
       );
     }
   };
@@ -966,65 +1242,44 @@ export default function App() {
     const loaded = sourceCanvasRef.current;
     if (!loaded) return;
 
-    if (!aiEnabled) {
-      setInfoBanner('AI Assist is Off. Enable AI On or run Quick Shape Scan (Local).');
-      return;
-    }
-
     aiAbortRef.current?.abort();
     const controller = new AbortController();
     aiAbortRef.current = controller;
 
     setIsProcessing(true);
-    setProcessingLabel('AI scanning UI elements, shapes, and objects...');
+    setProcessingLabel('Auto-scanning UI, shapes & objects (OpenCV 5 + DETR + SlimSAM)...');
     setErrorBanner(null);
     setInfoBanner(null);
 
     try {
-      const imageDataUrl = createResizedDataUrl(loaded, 1024);
-      const res = await fetch('/api/ai/scan-layers', {
+      const snap = getVisionSnapshot(loaded, 1024);
+      const res = await fetch('/api/vision/scan-layers', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageDataUrl, filterMode: scanFilter }),
+        body: JSON.stringify({ imageDataUrl: snap.dataUrl, filterMode: scanFilter }),
         signal: controller.signal,
       });
 
       const payload = (await res.json()) as {
         error?: string;
-        code?: string;
-        layers?: Array<{
-          name: string;
-          category: ExtractedLayer['category'];
-          shape: ExtractedLayer['shape'];
-          ymin: number;
-          xmin: number;
-          ymax: number;
-          xmax: number;
-          zIndex: number;
-          preset: MotionConfig['preset'];
-          punchInteriorHoles: boolean;
-          preserveEnclosedChildren: boolean;
-          confidence?: number;
-        }>;
+        width?: number;
+        height?: number;
+        layers?: VisionLayerResponseItem[];
+        engineSummary?: string;
       };
 
       if (!res.ok) {
-        if (res.status === 429 || payload.code === 'QUOTA_EXCEEDED') {
-          handleToggleAi(false);
-          void handleQuickShapeScan();
-          setInfoBanner(
-            payload.error ||
-              'Gemini free-tier quota reached — switched to Local mode and scanned shapes locally.'
-          );
-          return;
-        }
-        throw new Error(payload.error || 'AI layer scan failed.');
+        throw new Error(payload.error || 'Vision layer scan failed.');
       }
 
-      const aiItems = payload.layers ?? [];
-      if (aiItems.length === 0) {
-        throw new Error('AI scan returned zero layers. Try Quick Shape Scan or Smart Select.');
+      const visionItems = payload.layers ?? [];
+      if (visionItems.length === 0) {
+        await handleQuickShapeScan();
+        return;
       }
+
+      const vW = payload.width ?? snap.width;
+      const vH = payload.height ?? snap.height;
 
       const current = historyRef.current.present.layers;
       let workingLayers: PersistedLayer[] = [...current];
@@ -1033,23 +1288,20 @@ export default function App() {
       let firstExisting: PersistedLayer | null = null;
       let skipped = 0;
 
-      const sortedAiItems = [...aiItems].sort((a, b) => {
-        const areaA = (a.xmax - a.xmin) * (a.ymax - a.ymin);
-        const areaB = (b.xmax - b.xmin) * (b.ymax - b.ymin);
-        return areaB - areaA;
-      });
+      const sortedItems = [...visionItems].sort(
+        (a, b) => b.bbox.width * b.bbox.height - a.bbox.width * a.bbox.height
+      );
 
-      for (const item of sortedAiItems) {
-        const bbox = normalizedBoxToPixelBox(
-          {
-            ymin: item.ymin,
-            xmin: item.xmin,
-            ymax: item.ymax,
-            xmax: item.xmax,
-          },
+      for (const item of sortedItems) {
+        const rescaled = scaleVisionBoxAndMask(
+          item.bbox,
+          item.selectionMask,
+          vW,
+          vH,
           loaded.width,
           loaded.height
         );
+        const bbox = rescaled.bbox;
 
         const dup = findDuplicateCroppedLayer(bbox, workingLayers as ExtractedLayer[]);
         if (dup) {
@@ -1061,7 +1313,11 @@ export default function App() {
         maxZ += 1;
         const idx = workingLayers.length;
         const enclosingParent = findEnclosingParentLayer(bbox, workingLayers);
-        const erasedMask = computeBoxExternalIntruderMask(loaded, bbox);
+        const erasedMask = rescaled.selectionMask
+          ? undefined
+          : computeBoxExternalIntruderMask(loaded, bbox);
+        const isObj = item.category === 'object' || Boolean(item.isMultiColorObject);
+
         const created = buildLayerFromSpec(
           loaded,
           {
@@ -1072,13 +1328,14 @@ export default function App() {
             zIndex: current.length === 0 ? item.zIndex || idx + 1 : maxZ,
             preset: item.preset,
             sourceMethod: 'ai-scan',
-            confidence: item.confidence ?? 0.95,
+            confidence: item.confidence ?? 0.94,
             parentLayerId: enclosingParent?.id ?? null,
+            selectionMask: rescaled.selectionMask,
             erasedMask,
             cleanup: {
-              punchInteriorHoles: item.punchInteriorHoles,
-              preserveEnclosedChildren: item.preserveEnclosedChildren,
-              preserveMultiColorObject: item.category === 'object',
+              punchInteriorHoles: item.punchInteriorHoles ?? false,
+              preserveEnclosedChildren: item.preserveEnclosedChildren ?? true,
+              preserveMultiColorObject: isObj,
             },
           },
           idx * compConfig.staggerFrames
@@ -1096,7 +1353,7 @@ export default function App() {
       if (createdIds.length === 0) {
         if (firstExisting) setSelectedLayerId(firstExisting.id);
         setInfoBanner(
-          'All AI-detected elements are already cropped. Use Clear on Separated Layers to re-scan.'
+          'All detected elements are already cropped. Use Clear on Separated Layers to re-scan.'
         );
         return;
       }
@@ -1108,22 +1365,16 @@ export default function App() {
       }));
       if (skipped > 0) {
         setInfoBanner(
-          `Added ${createdIds.length} new AI layer(s) (big objects first); skipped ${skipped} already-cropped element(s).`
+          `Added ${createdIds.length} new layer(s) (${payload.engineSummary ?? 'OpenCV + SAM'}); skipped ${skipped} already-cropped element(s).`
         );
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
-      const parsedErr = parseGeminiApiError(err);
-      if (parsedErr.code === 'QUOTA_EXCEEDED') {
-        handleToggleAi(false);
-        void handleQuickShapeScan();
-        setInfoBanner(parsedErr.userMessage);
-        return;
-      }
-      setErrorBanner(
-        `${parsedErr.userMessage} Quick Shape Scan and Smart Select remain available locally.`
+      await handleQuickShapeScan();
+      setInfoBanner(
+        'Switched to browser-local shape scan fallback (server vision unavailable).'
       );
     } finally {
       if (aiAbortRef.current === controller) {
@@ -1143,7 +1394,14 @@ export default function App() {
     let best: PersistedLayer | null = null;
     let bestArea = Infinity;
     for (const candidate of existingLayers) {
-      if (candidate.id === excludeId || candidate.isParentBase || !candidate.visible) continue;
+      if (
+        candidate.id === excludeId ||
+        candidate.isParentBase ||
+        !candidate.visible ||
+        candidate.category === 'object'
+      ) {
+        continue;
+      }
       const candArea = candidate.bbox.width * candidate.bbox.height;
       if (candArea < childArea * 1.35) continue;
       if (
@@ -1215,11 +1473,14 @@ export default function App() {
     const excludeSet = new Set<string>([createdLayer.id]);
     if (enclosingParent) excludeSet.add(enclosingParent.id);
 
-    const enclosedChildren = findEnclosedChildLayers(
-      createdLayer.bbox,
-      updatedExisting as ExtractedLayer[],
-      excludeSet
-    );
+    const enclosedChildren =
+      createdLayer.category === 'object'
+        ? []
+        : findEnclosedChildLayers(
+            createdLayer.bbox,
+            updatedExisting as ExtractedLayer[],
+            excludeSet
+          );
 
     if (enclosedChildren.length > 0) {
       let excludedUnionRegion: LayerMaskRegion | undefined;
@@ -1297,6 +1558,119 @@ export default function App() {
     setErrorBanner(null);
     setInfoBanner(null);
 
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+
+    // Delay loading overlay briefly so cached SlimSAM decodes (~400ms) feel instantaneous
+    const slowTimer = window.setTimeout(() => {
+      setProcessingLabel('Smart selecting object with SlimSAM + OpenCV...');
+      setIsProcessing(true);
+    }, 550);
+
+    try {
+      const snap = getVisionSnapshot(loaded, 1024);
+      const xNorm = (pxX / loaded.width) * 1000;
+      const yNorm = (pxY / loaded.height) * 1000;
+
+      const res = await fetch('/api/vision/smart-select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageDataUrl: snap.dataUrl, xNorm, yNorm }),
+        signal: controller.signal,
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as { selection?: VisionLayerResponseItem | null };
+        const sel = data.selection;
+        if (sel) {
+          const rescaled = scaleVisionBoxAndMask(
+            sel.bbox,
+            sel.selectionMask,
+            snap.width,
+            snap.height,
+            loaded.width,
+            loaded.height
+          );
+          const current = layersRef.current;
+          const dup = findDuplicateCroppedLayer(rescaled.bbox, current);
+          if (dup) {
+            setSelectedLayerId(dup.id);
+            setRefinementNote(null);
+            setInfoBanner(
+              `Already cropped: selected existing "${dup.name}" layer (duplicate crop prevented).`
+            );
+            return;
+          }
+
+          const maxZ = current.reduce((m, l) => Math.max(m, l.zIndex), 0);
+          const isObj = sel.category === 'object' || Boolean(sel.isMultiColorObject);
+          const enclosingParent = findEnclosingParentLayer(rescaled.bbox, current);
+          const smartLayer = buildLayerFromSpec(
+            loaded,
+            {
+              name: sel.name,
+              category: sel.category,
+              shape: sel.shape,
+              bbox: rescaled.bbox,
+              zIndex: maxZ + 1,
+              preset: sel.preset,
+              sourceMethod: 'smart-select',
+              confidence: sel.confidence ?? 0.94,
+              parentLayerId: enclosingParent?.id ?? null,
+              selectionMask: rescaled.selectionMask,
+              erasedMask: rescaled.selectionMask
+                ? undefined
+                : computeBoxExternalIntruderMask(loaded, rescaled.bbox),
+              cleanup: {
+                punchInteriorHoles: sel.punchInteriorHoles ?? false,
+                preserveEnclosedChildren: sel.preserveEnclosedChildren ?? true,
+                preserveMultiColorObject: isObj,
+              },
+            },
+            current.length * compConfig.staggerFrames
+          );
+
+          let excludedCount = 0;
+          commitSnapshot((curr) => {
+            const exclusionRes = applyOuterLayerExclusionAndHierarchy(
+              loaded,
+              curr.layers,
+              smartLayer,
+              enclosingParent
+            );
+            excludedCount = exclusionRes.excludedCount;
+            return {
+              ...curr,
+              layers: [...exclusionRes.updatedExisting, exclusionRes.finalLayer],
+              selectedLayerId: exclusionRes.finalLayer.id,
+            };
+          });
+          setSelectedLayerIds([smartLayer.id]);
+          if (excludedCount > 0) {
+            setInfoBanner(
+              `Extracted "${smartLayer.name}" — excluded ${excludedCount} already-cropped inner layer${
+                excludedCount === 1 ? '' : 's'
+              }.`
+            );
+          }
+          return;
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      // Fall through to local Smart Select fallback below
+    } finally {
+      window.clearTimeout(slowTimer);
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
+      setIsProcessing(false);
+    }
+
+    // Fallback: deterministic browser-local Smart Select when server vision returns null or offline
     let localReg = runLocalSmartSelect(loaded, pxX, pxY, 36);
     const current = layersRef.current;
 
@@ -1319,209 +1693,268 @@ export default function App() {
       }
     }
 
-    const maxZ = current.reduce((m, l) => Math.max(m, l.zIndex), 0);
-
-    let createdId: string | null = null;
-    if (localReg) {
-      const isObj = localReg.category === 'object' || Boolean(localReg.isMultiColorObject);
-      const enclosingParent = findEnclosingParentLayer(localReg.bbox, current);
-      const localLayer = buildLayerFromSpec(
-        loaded,
-        {
-          name:
-            localReg.label ??
-            (isObj
-              ? `Smart Object (${localReg.shape})`
-              : `Smart Selected ${
-                  localReg.shape.charAt(0).toUpperCase() + localReg.shape.slice(1)
-                }`),
-          category: localReg.category,
-          shape: localReg.shape,
-          bbox: localReg.bbox,
-          zIndex: maxZ + 1,
-          preset: isObj ? 'scale-fade' : 'pop-spring',
-          sourceMethod: 'smart-select',
-          parentLayerId: enclosingParent?.id ?? null,
-          erasedMask: localReg.erasedMask,
-          cleanup: {
-            seedPoint: localReg.seedPoint,
-            preserveEnclosedChildren: true,
-            punchInteriorHoles: false,
-            preserveMultiColorObject: isObj,
-          },
-        },
-        current.length * compConfig.staggerFrames
-      );
-      createdId = localLayer.id;
-      let excludedCount = 0;
-      commitSnapshot((curr) => {
-        const res = applyOuterLayerExclusionAndHierarchy(
-          loaded,
-          curr.layers,
-          localLayer,
-          enclosingParent
-        );
-        excludedCount = res.excludedCount;
-        return {
-          ...curr,
-          layers: [...res.updatedExisting, res.finalLayer],
-          selectedLayerId: res.finalLayer.id,
-        };
-      });
-      if (excludedCount > 0) {
-        setInfoBanner(
-          `Extracted "${localLayer.name}" — excluded ${excludedCount} already-cropped inner layer${
-            excludedCount === 1 ? '' : 's'
-          }.`
-        );
-      }
+    if (!localReg) {
+      setInfoBanner('No distinct foreground object detected at that point.');
+      return;
     }
 
-    const totalPixels = Math.max(1, loaded.width * loaded.height);
-    const localArea = localReg ? localReg.bbox.width * localReg.bbox.height : 0;
-    const needsAiFallback = !localReg || localArea / totalPixels < 0.012;
-    if (!aiEnabled || !needsAiFallback) return;
+    const maxZ = current.reduce((m, l) => Math.max(m, l.zIndex), 0);
+    const isObj = localReg.category === 'object' || Boolean(localReg.isMultiColorObject);
+    const enclosingParent = findEnclosingParentLayer(localReg.bbox, current);
+    const localLayer = buildLayerFromSpec(
+      loaded,
+      {
+        name:
+          localReg.label ??
+          (isObj
+            ? `Smart Object (${localReg.shape})`
+            : `Smart Selected ${
+                localReg.shape.charAt(0).toUpperCase() + localReg.shape.slice(1)
+              }`),
+        category: localReg.category,
+        shape: localReg.shape,
+        bbox: localReg.bbox,
+        zIndex: maxZ + 1,
+        preset: isObj ? 'scale-fade' : 'pop-spring',
+        sourceMethod: 'smart-select',
+        parentLayerId: enclosingParent?.id ?? null,
+        erasedMask: localReg.erasedMask,
+        cleanup: {
+          seedPoint: localReg.seedPoint,
+          preserveEnclosedChildren: true,
+          punchInteriorHoles: false,
+          preserveMultiColorObject: isObj,
+        },
+      },
+      current.length * compConfig.staggerFrames
+    );
 
-    const controller = new AbortController();
-    aiAbortRef.current = controller;
-
-    try {
-      const imageDataUrl = createResizedDataUrl(loaded, 960);
-      const xNorm = (pxX / loaded.width) * 1000;
-      const yNorm = (pxY / loaded.height) * 1000;
-
-      const res = await fetch('/api/ai/smart-select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageDataUrl, xNorm, yNorm }),
-        signal: controller.signal,
-      });
-
-      if (res.status === 429) {
-        const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
-        handleToggleAi(false);
-        setInfoBanner(
-          errPayload.error ||
-            'Gemini free-tier quota reached — switched to Local mode. Local Smart Select remains active.'
-        );
-        return;
-      }
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        selection?: {
-          name: string;
-          category: ExtractedLayer['category'];
-          shape: ExtractedLayer['shape'];
-          ymin: number;
-          xmin: number;
-          ymax: number;
-          xmax: number;
-          preset: MotionConfig['preset'];
-          punchInteriorHoles: boolean;
-          preserveEnclosedChildren: boolean;
-        };
-      };
-      const sel = data.selection;
-      if (!sel) return;
-
-      const aiBbox = normalizedBoxToPixelBox(
-        { ymin: sel.ymin, xmin: sel.xmin, ymax: sel.ymax, xmax: sel.xmax },
-        loaded.width,
-        loaded.height
+    let excludedCount = 0;
+    commitSnapshot((curr) => {
+      const exclusionRes = applyOuterLayerExclusionAndHierarchy(
+        loaded,
+        curr.layers,
+        localLayer,
+        enclosingParent
       );
-
-      const otherLayers = layersRef.current.filter((l) => l.id !== createdId);
-      const dupAi = findDuplicateCroppedLayer(aiBbox, otherLayers);
-      if (dupAi) {
-        if (createdId) {
-          previewSnapshot((curr) => ({
-            ...curr,
-            layers: curr.layers.filter((l) => l.id !== createdId),
-            selectedLayerId: dupAi.id,
-          }));
-        } else {
-          setSelectedLayerId(dupAi.id);
-        }
-        setInfoBanner(
-          `Already cropped: selected existing "${dupAi.name}" layer (duplicate crop prevented).`
-        );
-        return;
-      }
-
-      const localSeed = {
-        x: Math.max(0, Math.min(aiBbox.width - 1, pxX - aiBbox.x)),
-        y: Math.max(0, Math.min(aiBbox.height - 1, pxY - aiBbox.y)),
+      excludedCount = exclusionRes.excludedCount;
+      return {
+        ...curr,
+        layers: [...exclusionRes.updatedExisting, exclusionRes.finalLayer],
+        selectedLayerId: exclusionRes.finalLayer.id,
       };
-
-      const refinedCleanup: CleanupOptions = {
-        tolerance: 36,
-        edgeFeather: 1,
-        maskExpand: 0,
-        punchInteriorHoles: sel.punchInteriorHoles,
-        preserveEnclosedChildren: sel.preserveEnclosedChildren,
-        defringe: true,
-        seedPoint: localSeed,
-        bgColor: loaded.bgColor,
-      };
-
-      if (createdId) {
-        previewSnapshot((curr) => ({
-          ...curr,
-          layers: curr.layers.map((l) =>
-            l.id === createdId
-              ? {
-                  ...l,
-                  name: sel.name,
-                  category: sel.category,
-                  shape: sel.shape,
-                  bbox: aiBbox,
-                  cleanup: refinedCleanup,
-                  motion: { ...l.motion, preset: sel.preset },
-                }
-              : l
-          ),
-        }));
-      } else {
-        const enclosingParent = findEnclosingParentLayer(aiBbox, otherLayers);
-        const newAiLayer = buildLayerFromSpec(
-          loaded,
-          {
-            name: sel.name,
-            category: sel.category,
-            shape: sel.shape,
-            bbox: aiBbox,
-            zIndex: maxZ + 1,
-            preset: sel.preset,
-            sourceMethod: 'smart-select',
-            parentLayerId: enclosingParent?.id ?? null,
-            cleanup: refinedCleanup,
-          },
-          otherLayers.length * compConfig.staggerFrames
-        );
-        commitSnapshot((curr) => {
-          const res = applyOuterLayerExclusionAndHierarchy(
-            loaded,
-            curr.layers,
-            newAiLayer,
-            enclosingParent
-          );
-          return {
-            ...curr,
-            layers: [...res.updatedExisting, res.finalLayer],
-            selectedLayerId: res.finalLayer.id,
-          };
-        });
-      }
-    } catch {
-      // Keep local Smart Selection result silently if AI endpoint is unavailable or aborted
-    } finally {
-      if (aiAbortRef.current === controller) {
-        aiAbortRef.current = null;
-      }
+    });
+    setSelectedLayerIds([localLayer.id]);
+    if (excludedCount > 0) {
+      setInfoBanner(
+        `Extracted "${localLayer.name}" — excluded ${excludedCount} already-cropped inner layer${
+          excludedCount === 1 ? '' : 's'
+        }.`
+      );
     }
   };
 
-  const handleManualBoxCreate = (bbox: PixelBox) => {
+  const handleColorSelectClick = (
+    pxX: number,
+    pxY: number,
+    options: { tolerance: number; contiguous: boolean; fillHoles: boolean }
+  ) => {
+    const loaded = sourceCanvasRef.current;
+    if (!loaded) return;
+    setErrorBanner(null);
+    setInfoBanner(null);
+
+    const res = computeColorSelectMask(
+      loaded.imageData.data,
+      loaded.width,
+      loaded.height,
+      pxX,
+      pxY,
+      options
+    );
+    if (!res) {
+      setInfoBanner(
+        'No matching color region detected at that point — try increasing Tolerance.'
+      );
+      return;
+    }
+
+    const maxZ = layersRef.current.reduce((m, l) => Math.max(m, l.zIndex), 0);
+    const enclosingParent = findEnclosingParentLayer(res.bbox, layersRef.current);
+    const labelShape = res.shape.charAt(0).toUpperCase() + res.shape.slice(1);
+    const modePrefix = options.contiguous ? 'Color' : 'Global Color';
+
+    const created = buildLayerFromSpec(
+      loaded,
+      {
+        name: `${modePrefix} ${labelShape} ${layersRef.current.length + 1}`,
+        category: res.category,
+        shape: res.shape,
+        bbox: res.bbox,
+        zIndex: maxZ + 1,
+        preset: res.shape === 'circle' || res.shape === 'pill' ? 'pop-spring' : 'scale-fade',
+        sourceMethod: 'color-select',
+        parentLayerId: enclosingParent?.id ?? null,
+        selectionMask: res.selectionMask,
+        cleanup: {
+          tolerance: 0,
+          edgeFeather: 1,
+          maskExpand: 0,
+          punchInteriorHoles: false,
+          preserveEnclosedChildren: true,
+          defringe: true,
+          preserveMultiColorObject: true,
+        },
+      },
+      layersRef.current.length * compConfig.staggerFrames
+    );
+
+    let excludedCount = 0;
+    commitSnapshot((curr) => {
+      const exclusionRes = applyOuterLayerExclusionAndHierarchy(
+        loaded,
+        curr.layers,
+        created,
+        enclosingParent
+      );
+      excludedCount = exclusionRes.excludedCount;
+      return {
+        ...curr,
+        layers: [...exclusionRes.updatedExisting, exclusionRes.finalLayer],
+        selectedLayerId: exclusionRes.finalLayer.id,
+      };
+    });
+    setSelectedLayerIds([created.id]);
+
+    if (scanFilter !== 'all' && scanFilter !== created.category) {
+      setScanFilter('all');
+    }
+
+    if (excludedCount > 0) {
+      setInfoBanner(
+        `Extracted "${created.name}" (${res.foregroundCount} px) — excluded ${excludedCount} already-cropped inner layer${
+          excludedCount === 1 ? '' : 's'
+        }.`
+      );
+    }
+  };
+
+  const handleFreehandCropCreate = (
+    points: Array<{ x: number; y: number }>,
+    options: { stripLocalBg: boolean; feather: number }
+  ) => {
+    const loaded = sourceCanvasRef.current;
+    if (!loaded) return;
+    setErrorBanner(null);
+    setInfoBanner(null);
+
+    const res = rasterizeFreehandPolygonMask(loaded.width, loaded.height, points);
+    if (!res) {
+      setInfoBanner('Freehand outline too small — drag a wider loop around the target.');
+      return;
+    }
+
+    let finalMask = res.selectionMask;
+    let finalBbox = res.bbox;
+
+    if (options.stripLocalBg) {
+      const { x, y, width, height } = res.bbox;
+      const cropRgba = new Uint8ClampedArray(width * height * 4);
+      for (let row = 0; row < height; row++) {
+        const srcStart = ((y + row) * loaded.width + x) * 4;
+        cropRgba.set(
+          loaded.imageData.data.subarray(srcStart, srcStart + width * 4),
+          row * width * 4
+        );
+      }
+      const cleaned = applyTransparentCleanup(cropRgba, width, height, {
+        tolerance: 24,
+        edgeFeather: 0,
+        punchInteriorHoles: false,
+        preserveEnclosedChildren: true,
+        defringe: false,
+        useLocalCropBg: true,
+        preserveMultiColorObject: true,
+      });
+      const subMask = decodeMaskRegionIntoBox(res.selectionMask, res.bbox);
+      if (subMask) {
+        let kept = 0;
+        for (let i = 0; i < width * height; i++) {
+          if (subMask[i] && cleaned[i * 4 + 3] <= 20) {
+            subMask[i] = 0;
+          }
+          if (subMask[i]) kept++;
+        }
+        if (kept >= 16) {
+          const snapped = createMaskRegionFromSubMask(subMask, res.bbox);
+          if (snapped) {
+            finalMask = snapped;
+            finalBbox = snapped.bbox;
+          }
+        }
+      }
+    }
+
+    const maxZ = layersRef.current.reduce((m, l) => Math.max(m, l.zIndex), 0);
+    const enclosingParent = findEnclosingParentLayer(finalBbox, layersRef.current);
+    const labelShape = res.shape.charAt(0).toUpperCase() + res.shape.slice(1);
+
+    const created = buildLayerFromSpec(
+      loaded,
+      {
+        name: `Freehand ${labelShape} ${layersRef.current.length + 1}`,
+        category: res.category,
+        shape: res.shape,
+        bbox: finalBbox,
+        zIndex: maxZ + 1,
+        preset: res.shape === 'circle' || res.shape === 'pill' ? 'pop-spring' : 'scale-fade',
+        sourceMethod: 'freehand-crop',
+        parentLayerId: enclosingParent?.id ?? null,
+        selectionMask: finalMask,
+        cleanup: {
+          tolerance: 0,
+          edgeFeather: options.feather,
+          maskExpand: 0,
+          punchInteriorHoles: false,
+          preserveEnclosedChildren: true,
+          defringe: options.stripLocalBg,
+          preserveMultiColorObject: true,
+        },
+      },
+      layersRef.current.length * compConfig.staggerFrames
+    );
+
+    let excludedCount = 0;
+    commitSnapshot((curr) => {
+      const exclusionRes = applyOuterLayerExclusionAndHierarchy(
+        loaded,
+        curr.layers,
+        created,
+        enclosingParent
+      );
+      excludedCount = exclusionRes.excludedCount;
+      return {
+        ...curr,
+        layers: [...exclusionRes.updatedExisting, exclusionRes.finalLayer],
+        selectedLayerId: exclusionRes.finalLayer.id,
+      };
+    });
+    setSelectedLayerIds([created.id]);
+
+    if (scanFilter !== 'all' && scanFilter !== created.category) {
+      setScanFilter('all');
+    }
+
+    if (excludedCount > 0) {
+      setInfoBanner(
+        `Extracted "${created.name}" — excluded ${excludedCount} already-cropped inner layer${
+          excludedCount === 1 ? '' : 's'
+        }.`
+      );
+    }
+  };
+
+  const handleManualBoxCreate = async (bbox: PixelBox) => {
     const loaded = sourceCanvasRef.current;
     if (!loaded) return;
     setInfoBanner(null);
@@ -1574,12 +2007,72 @@ export default function App() {
         selectedLayerId: res.finalLayer.id,
       };
     });
+    setSelectedLayerIds([created.id]);
     if (excludedCount > 0) {
       setInfoBanner(
         `Extracted "${created.name}" — excluded ${excludedCount} already-cropped inner layer${
           excludedCount === 1 ? '' : 's'
         }.`
       );
+    }
+
+    // Upgrade the cropped region in-place with pixel-accurate SlimSAM + OpenCV GrabCut matte
+    try {
+      const snap = getVisionSnapshot(loaded, 1024);
+      const boxNorm = {
+        xmin: (bbox.x / loaded.width) * 1000,
+        ymin: (bbox.y / loaded.height) * 1000,
+        xmax: ((bbox.x + bbox.width) / loaded.width) * 1000,
+        ymax: ((bbox.y + bbox.height) / loaded.height) * 1000,
+      };
+      const res = await fetch('/api/vision/segment-box', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageDataUrl: snap.dataUrl, boxNorm }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        segment?: {
+          name?: string;
+          bbox: PixelBox;
+          category: ExtractedLayer['category'];
+          shape: ExtractedLayer['shape'];
+          selectionMask?: LayerMaskRegion;
+          confidence?: number;
+        } | null;
+      };
+      const seg = data.segment;
+      if (!seg?.selectionMask) return;
+
+      const rescaled = scaleVisionBoxAndMask(
+        seg.bbox,
+        seg.selectionMask,
+        snap.width,
+        snap.height,
+        loaded.width,
+        loaded.height
+      );
+      if (!rescaled.selectionMask) return;
+
+      previewSnapshot((curr) => ({
+        ...curr,
+        layers: curr.layers.map((l) =>
+          l.id === created.id
+            ? {
+                ...l,
+                name: seg.name ? `Cropped ${seg.name}` : l.name,
+                category: seg.category,
+                shape: seg.shape,
+                bbox: rescaled.bbox,
+                selectionMask: rescaled.selectionMask,
+                erasedMask: undefined,
+                confidence: seg.confidence ?? l.confidence,
+              }
+            : l
+        ),
+      }));
+    } catch {
+      // Keep local manual crop result silently if vision endpoint unavailable
     }
   };
 
@@ -1594,8 +2087,16 @@ export default function App() {
     if (!loaded || !asset || points.length === 0) return;
     setErrorBanner(null);
     setInfoBanner(null);
+    setBrushSavedLayerName(null);
 
     const existingRegion = historyRef.current.present.activeSelectionMask;
+    if (mode === 'subtract' && !existingRegion) {
+      setInfoBanner(
+        'No Smart Brush selection yet — paint with + Add first, then use − Subtract to trim areas out.'
+      );
+      return;
+    }
+
     const excludeRegions: LayerMaskRegion[] = [];
 
     if (mode === 'add') {
@@ -1642,6 +2143,7 @@ export default function App() {
   };
 
   const handleClearSmartBrushSelection = () => {
+    setBrushSavedLayerName(null);
     if (!historyRef.current.present.activeSelectionMask) return;
     commitSnapshot((curr) => ({
       ...curr,
@@ -1692,6 +2194,7 @@ export default function App() {
     );
 
     let excludedCount = 0;
+    let savedSnap: StudioSnapshot | null = null;
     commitSnapshot((curr) => {
       const res = applyOuterLayerExclusionAndHierarchy(
         loaded,
@@ -1700,20 +2203,27 @@ export default function App() {
         enclosingParent
       );
       excludedCount = res.excludedCount;
-      return {
+      const nextSnap: StudioSnapshot = {
         ...curr,
         layers: [...res.updatedExisting, res.finalLayer],
         selectedLayerId: res.finalLayer.id,
         activeSelectionMask: null,
       };
+      savedSnap = nextSnap;
+      return nextSnap;
     });
-    if (excludedCount > 0) {
-      setInfoBanner(
-        `Extracted "${created.name}" — excluded ${excludedCount} already-cropped inner layer${
-          excludedCount === 1 ? '' : 's'
-        }.`
-      );
+    setSelectedLayerIds([created.id]);
+    setBrushSavedLayerName(created.name);
+    if (savedSnap) {
+      void flushWorkspaceSave(savedSnap);
     }
+    setInfoBanner(
+      excludedCount > 0
+        ? `Saved brush layer "${created.name}" (excluded ${excludedCount} inner layer${
+            excludedCount === 1 ? '' : 's'
+          }).`
+        : `Saved brush layer "${created.name}" to workspace.`
+    );
   };
 
   const handleToggleLock = useCallback(
@@ -1789,6 +2299,13 @@ export default function App() {
     if (!transfer.erasedRegion) {
       return;
     }
+
+    if (eraserBaseSnapshotRef.current === null) {
+      eraserBaseSnapshotRef.current = historyRef.current.present;
+    }
+    eraserLastLayerNameRef.current = targetLayer.name;
+    setEraserUnsavedCount((c) => c + 1);
+    setEraserSavedLayerName(null);
 
     if (parentLayer) {
       const nextParentBbox = transfer.nextParentBbox ?? parentLayer.bbox;
@@ -1892,6 +2409,30 @@ export default function App() {
       ],
     }));
   };
+
+  const handleSaveEraserEdits = useCallback(() => {
+    const snap = historyRef.current.present;
+    const activeName =
+      eraserLastLayerNameRef.current ||
+      snap.layers.find((l) => l.id === snap.selectedLayerId)?.name ||
+      'Layer';
+    void flushWorkspaceSave(snap);
+    eraserBaseSnapshotRef.current = null;
+    eraserLastLayerNameRef.current = activeName;
+    setEraserUnsavedCount(0);
+    setEraserSavedLayerName(activeName);
+    setInfoBanner(`Saved brush & eraser edits on "${activeName}" to workspace.`);
+  }, [flushWorkspaceSave, historyRef]);
+
+  const handleDiscardEraserEdits = useCallback(() => {
+    const baseSnap = eraserBaseSnapshotRef.current;
+    eraserBaseSnapshotRef.current = null;
+    setEraserUnsavedCount(0);
+    setEraserSavedLayerName(null);
+    if (!baseSnap) return;
+    commitSnapshot(() => baseSnap);
+    setInfoBanner('Discarded unsaved eraser strokes.');
+  }, [commitSnapshot]);
 
   const handleUpdateLayerBox = (id: string, bbox: PixelBox, commit = true) => {
     const existing = historyRef.current.present.layers.find((l) => l.id === id);
@@ -2345,13 +2886,9 @@ export default function App() {
   };
 
   const handleAiRefineLayer = async (id: string) => {
-    if (!aiEnabled) {
-      setInfoBanner('AI Assist is Off. Toggle AI On to use AI Refine.');
-      return;
-    }
     const layer = layersRef.current.find((l) => l.id === id);
     const loaded = sourceCanvasRef.current;
-    if (!layer || !loaded || !layer.previewDataUrl) return;
+    if (!layer || !loaded) return;
 
     aiAbortRef.current?.abort();
     const controller = new AbortController();
@@ -2362,19 +2899,18 @@ export default function App() {
     setErrorBanner(null);
 
     try {
-      const cropDataUrl = await urlToBase64DataUrl(layer.previewDataUrl);
-      const res = await fetch('/api/ai/refine-layer', {
+      const cropSnap = createSourceCropPngDataUrl(loaded, layer.bbox, 840);
+      const res = await fetch('/api/vision/refine-layer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          cropDataUrl,
+          cropDataUrl: cropSnap.dataUrl,
           layerName: layer.name,
         }),
         signal: controller.signal,
       });
       const data = (await res.json()) as {
         error?: string;
-        code?: string;
         refinement?: {
           tolerance: number;
           edgeFeather: number;
@@ -2383,21 +2919,36 @@ export default function App() {
           defringe: boolean;
           suggestedName: string;
           notes: string;
+          selectionMask?: LayerMaskRegion;
         };
       };
       if (!res.ok || !data.refinement) {
-        if (res.status === 429 || data.code === 'QUOTA_EXCEEDED') {
-          handleToggleAi(false);
-          setInfoBanner(
-            data.error ||
-              'Gemini free-tier quota reached — switched to Local mode. Adjust Edge Cleanup sliders manually anytime.'
-          );
-          return;
-        }
-        throw new Error(data.error || 'AI Refine failed.');
+        throw new Error(data.error || 'Matte refinement failed.');
       }
 
       const ref = data.refinement;
+      let nextSelectionMask = layer.selectionMask;
+      if (ref.selectionMask) {
+        const rescaledCropMask = scaleVisionBoxAndMask(
+          ref.selectionMask.bbox,
+          ref.selectionMask,
+          cropSnap.width,
+          cropSnap.height,
+          layer.bbox.width,
+          layer.bbox.height
+        );
+        if (rescaledCropMask.selectionMask) {
+          nextSelectionMask = {
+            ...rescaledCropMask.selectionMask,
+            bbox: {
+              ...rescaledCropMask.selectionMask.bbox,
+              x: layer.bbox.x + rescaledCropMask.selectionMask.bbox.x,
+              y: layer.bbox.y + rescaledCropMask.selectionMask.bbox.y,
+            },
+          };
+        }
+      }
+
       const nextCleanup: CleanupOptions = {
         ...layer.cleanup,
         tolerance: ref.tolerance,
@@ -2414,6 +2965,8 @@ export default function App() {
             ? {
                 ...l,
                 name: ref.suggestedName || l.name,
+                selectionMask: nextSelectionMask,
+                erasedMask: nextSelectionMask ? undefined : l.erasedMask,
                 cleanup: nextCleanup,
               }
             : l
@@ -2422,16 +2975,12 @@ export default function App() {
       setRefinementNote(ref.notes);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setRefinementNote('AI refinement stopped.');
+        setRefinementNote('Matte refinement stopped.');
         return;
       }
-      const parsedErr = parseGeminiApiError(err);
-      if (parsedErr.code === 'QUOTA_EXCEEDED') {
-        handleToggleAi(false);
-        setInfoBanner(parsedErr.userMessage);
-        return;
-      }
-      setErrorBanner(parsedErr.userMessage);
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Unable to refine layer matte.'
+      );
     } finally {
       if (aiAbortRef.current === controller) {
         aiAbortRef.current = null;
@@ -2563,6 +3112,21 @@ export default function App() {
       };
     });
   };
+
+  const handleReorderLayer = useCallback(
+    (draggedId: string, targetId: string, position: 'above' | 'below') => {
+      commitSnapshot((curr) => {
+        const reordered = reorderLayersByDrop(curr.layers, draggedId, targetId, position);
+        return reordered === curr.layers
+          ? curr
+          : {
+              ...curr,
+              layers: reordered,
+            };
+      });
+    },
+    [commitSnapshot]
+  );
 
   const handleApplyStagger = (staggerFrames: number) => {
     commitSnapshot((curr) => {
@@ -2878,6 +3442,7 @@ export default function App() {
           }
           onToggleLock={handleToggleLock}
           onMoveLayerZ={handleMoveLayerZ}
+          onReorderLayer={handleReorderLayer}
           onDuplicateLayer={handleDuplicateLayer}
           onMergeSelectedLayers={handleMergeSelectedLayers}
           onDeleteSelectedLayers={handleDeleteSelectedLayers}
@@ -2900,6 +3465,10 @@ export default function App() {
               activeSelectionMask: null,
             }));
             setSelectedLayerIds([]);
+            setBrushSavedLayerName(null);
+            setEraserUnsavedCount(0);
+            setEraserSavedLayerName(null);
+            eraserBaseSnapshotRef.current = null;
             setRefinementNote(null);
             setInfoBanner(null);
           }}
@@ -2926,6 +3495,8 @@ export default function App() {
             onToolModeChange={setToolMode}
             onSelectLayer={(id) => handleSelectLayer(id, false)}
             onSmartSelectClick={(x, y) => void handleSmartSelectClick(x, y)}
+            onColorSelectClick={handleColorSelectClick}
+            onFreehandCropCreate={handleFreehandCropCreate}
             onManualBoxCreate={handleManualBoxCreate}
             onUpdateLayerBox={handleUpdateLayerBox}
             activeSelectionMask={activeSelectionMask}
@@ -2934,7 +3505,12 @@ export default function App() {
             }
             onExtractSmartBrushSelection={handleExtractSmartBrushSelection}
             onClearSmartBrushSelection={handleClearSmartBrushSelection}
+            brushSavedLayerName={brushSavedLayerName}
             onLayerEraseCommit={handleLayerEraseCommit}
+            eraserUnsavedCount={eraserUnsavedCount}
+            eraserSavedLayerName={eraserSavedLayerName}
+            onSaveEraserEdits={handleSaveEraserEdits}
+            onDiscardEraserEdits={handleDiscardEraserEdits}
             onLockedLayerAttempt={handleLockedLayerAttempt}
             isProcessing={isProcessing}
             processingLabel={processingLabel}

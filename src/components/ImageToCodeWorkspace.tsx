@@ -158,7 +158,8 @@ export const ImageToCodeWorkspace: React.FC<ImageToCodeWorkspaceProps> = ({
             type="button"
             onClick={onToggleLeft}
             aria-expanded={leftOpen}
-            aria-label={leftOpen ? 'Hide layers sidebar' : 'Show layers sidebar'}
+            aria-label={leftOpen ? 'Hide Layers & Scan sidebar' : 'Show Layers & Scan sidebar'}
+            title={leftOpen ? 'Hide Layers & Scan sidebar' : 'Show Layers & Scan sidebar'}
             className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
               leftOpen
                 ? 'bg-zinc-200/80 text-zinc-900 dark:bg-white/[0.08] dark:text-zinc-100'

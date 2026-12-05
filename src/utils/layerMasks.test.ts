@@ -556,5 +556,42 @@ test('applyLayerMasksToRgba applies soft erasedFeather falloff along erasedMask 
   assert.equal(softened[(15 * w + 2) * 4 + 3], 255);
 });
 
+test('computeSmartBrushSelection subtract mode cleanly removes contrasting text/detail pixels under brush tip', () => {
+  const w = 60;
+  const h = 40;
+  const rgba = makeSolidImage(w, h, 245, 246, 248);
+  // Blue card with dark contrasting bar inside
+  paintRect(rgba, w, 10, 8, 40, 24, 37, 99, 235);
+  paintRect(rgba, w, 24, 15, 12, 10, 15, 23, 42);
+  const edgeMap = computeBrushEdgeMap(rgba, w, h);
 
+  const fullSelection = computeSmartBrushSelection({
+    rgba,
+    edgeMap,
+    width: w,
+    height: h,
+    points: [{ x: 16, y: 20 }],
+    brushSize: 18,
+    mode: 'add',
+    autoCompleteObject: true,
+    canvasBgColor: [245, 246, 248],
+  });
+  assert.equal(fullSelection[20 * w + 30], 1);
 
+  // Brush subtract directly across the contrasting dark bar at (30, 20)
+  const trimmed = computeSmartBrushSelection({
+    rgba,
+    edgeMap,
+    width: w,
+    height: h,
+    points: [{ x: 30, y: 20 }],
+    brushSize: 20,
+    mode: 'subtract',
+    existingMask: fullSelection,
+  });
+
+  // Contrasting core pixel directly under subtract brush must be removed (0)
+  assert.equal(trimmed[20 * w + 30], 0);
+  // Left side of card remains selected (1)
+  assert.equal(trimmed[20 * w + 14], 1);
+});

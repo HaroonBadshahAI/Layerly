@@ -10,6 +10,10 @@ import {
   applyOpenCvGuidedAlphaMatte,
   runOpenCvGrabCutMask,
 } from './openCvEngine';
+import {
+  analyzeMaskShapeMetrics,
+  classifyContourGeometry,
+} from './maskGeometry';
 
 export function computeBoxIoU(a: PixelBox, b: PixelBox): number {
   const x1 = Math.max(a.x, b.x);
@@ -161,7 +165,8 @@ export function estimateBackgroundColor(
 }
 
 /**
- * Classifies a binary foreground mask's geometry into circle, square, rectangle, pill, icon, or organic.
+ * Classifies a binary foreground mask's geometry into circle, star, triangle, polygon,
+ * sharp/rounded square, sharp/rounded rectangle, pill, icon, or organic.
  */
 export function classifyGeometry(
   mask: Uint8Array,
@@ -205,30 +210,28 @@ export function classifyGeometry(
 
   const bw = maxX - minX + 1;
   const bh = maxY - minY + 1;
-  const boxArea = bw * bh;
-  const fillRatio = area / boxArea;
-  const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
-  const circularity = perimeter > 0 ? (4 * Math.PI * area) / (perimeter * perimeter) : 0;
+  const metrics = analyzeMaskShapeMetrics(mask, width, height);
+  const geo = classifyContourGeometry({
+    area,
+    perimeter,
+    width: bw,
+    height: bh,
+    vertices: metrics.starPeaks >= 3 ? metrics.starPeaks : 8,
+    solidity: metrics.approximateSolidity,
+    cornerFillRatio: metrics.cornerFillRatio,
+    minEdgeContactRatio: metrics.minEdgeContactRatio,
+    avgEdgeContactRatio: metrics.avgEdgeContactRatio,
+    starPeaks: metrics.starPeaks,
+    starPeakValleyRatio: metrics.starPeakValleyRatio,
+  });
 
-  if (aspect <= 1.22 && circularity >= 0.72 && fillRatio >= 0.65 && fillRatio <= 0.88) {
-    return { shape: 'circle', category: 'shape', area, circularity, fillRatio };
-  }
-  if (aspect <= 1.2 && fillRatio >= 0.38 && fillRatio < 0.65 && bw >= 32 && bh >= 32) {
-    return { shape: 'circle', category: 'shape', area, circularity, fillRatio };
-  }
-  if (aspect <= 1.18 && fillRatio >= 0.86) {
-    return { shape: 'square', category: 'shape', area, circularity, fillRatio };
-  }
-  if (aspect > 1.18 && fillRatio >= 0.88) {
-    return { shape: 'rectangle', category: 'shape', area, circularity, fillRatio };
-  }
-  if (aspect >= 1.7 && fillRatio >= 0.74 && fillRatio < 0.88) {
-    return { shape: 'pill', category: 'ui-element', area, circularity, fillRatio };
-  }
-  if (bw <= 88 && bh <= 88 && area < 6500) {
-    return { shape: 'icon', category: 'ui-element', area, circularity, fillRatio };
-  }
-  return { shape: 'organic', category: 'object', area, circularity, fillRatio };
+  return {
+    shape: geo.shape,
+    category: geo.category,
+    area,
+    circularity: geo.circularity,
+    fillRatio: geo.fillRatio,
+  };
 }
 
 function computeSobelEdgeMap(

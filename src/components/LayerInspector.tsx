@@ -365,12 +365,13 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={!aiEnabled}
+                disabled={layer.locked}
                 onClick={() => onAiRefineLayer(layer.id)}
+                title="Refine foreground cutout using free OpenCV 5 GrabCut matte separation"
                 className="flex items-center gap-1 text-xs font-medium text-orange-600 dark:text-orange-400 hover:text-orange-500 dark:hover:text-orange-300 disabled:text-zinc-400 dark:disabled:text-zinc-600 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                {aiEnabled ? 'AI Refine' : 'AI Off'}
+                Auto-Refine
               </button>
             )}
           </div>

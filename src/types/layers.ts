@@ -2,9 +2,14 @@ export type LayerCategory = 'ui-element' | 'shape' | 'object';
 
 export type ShapeGeometry =
   | 'rectangle'
+  | 'rounded-rectangle'
   | 'square'
+  | 'rounded-square'
   | 'circle'
   | 'pill'
+  | 'star'
+  | 'triangle'
+  | 'polygon'
   | 'icon'
   | 'text'
   | 'organic';
@@ -123,7 +128,15 @@ export interface ExtractedLayer {
   /** CSS mix-blend-mode applied when compositing this layer over underlying layers */
   blendMode?: LayerBlendMode;
   confidence: number;
-  sourceMethod: 'ai-scan' | 'shape-scan' | 'smart-select' | 'smart-brush' | 'manual-crop' | 'parent-base';
+  sourceMethod:
+    | 'ai-scan'
+    | 'shape-scan'
+    | 'smart-select'
+    | 'smart-brush'
+    | 'manual-crop'
+    | 'color-select'
+    | 'freehand-crop'
+    | 'parent-base';
   /** Optional parent layer ID for child crops and non-destructive pixel restoration */
   parentLayerId?: string | null;
   /** Marks an auto-created parent base layer holding pixels restored from erased child layers */

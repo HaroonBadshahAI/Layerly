@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   ChevronDown,
   Crosshair,
   Eraser,
@@ -8,14 +9,21 @@ import {
   Focus,
   Grid3x3,
   Hand,
+  Lasso,
   Layers,
+  Magnet,
   Map as MapIcon,
   Maximize2,
+  Minus,
   MousePointer,
   Paintbrush,
   PanelLeft,
   PanelRight,
+  Pipette,
+  Plus,
   Redo2,
+  RotateCcw,
+  Save,
   Scan,
   SquareDashedMousePointer,
   SquareX,
@@ -31,7 +39,11 @@ import type {
 } from '../types/layers';
 import { decodeMaskRegionIntoBox } from '../utils/layerMasks';
 import { getBlendModeCssValue } from '../utils/blendModes';
-import { computeSnapBox, type SnapGuide } from '../utils/canvasGuides';
+import {
+  computeSnapBox,
+  computeSnapResizeBox,
+  type SnapGuide,
+} from '../utils/canvasGuides';
 import {
   BASE_CANVAS_WIDTH,
   clampZoom,
@@ -43,9 +55,13 @@ import {
   ZOOM_PRESETS,
 } from '../utils/canvasViewport';
 
+import { simplifyPolygonPoints } from '../utils/manualSelection';
+
 export type CanvasToolMode =
   | 'smart-select'
   | 'smart-brush'
+  | 'color-select'
+  | 'freehand-crop'
   | 'manual-crop'
   | 'eraser'
   | 'inspect'
@@ -69,6 +85,15 @@ interface CanvasWorkspaceProps {
   onToolModeChange: (mode: CanvasToolMode) => void;
   onSelectLayer: (id: string) => void;
   onSmartSelectClick: (pxX: number, pxY: number) => void;
+  onColorSelectClick: (
+    pxX: number,
+    pxY: number,
+    options: { tolerance: number; contiguous: boolean; fillHoles: boolean }
+  ) => void;
+  onFreehandCropCreate: (
+    points: Array<{ x: number; y: number }>,
+    options: { stripLocalBg: boolean; feather: number }
+  ) => void;
   onManualBoxCreate: (bbox: PixelBox) => void;
   onUpdateLayerBox: (id: string, bbox: PixelBox, commit?: boolean) => void;
   activeSelectionMask: LayerMaskRegion | null;
@@ -80,12 +105,17 @@ interface CanvasWorkspaceProps {
   ) => void;
   onExtractSmartBrushSelection: () => void;
   onClearSmartBrushSelection: () => void;
+  brushSavedLayerName?: string | null;
   onLayerEraseCommit: (
     layerId: string,
     strokePoints: Array<{ x: number; y: number }>,
     eraserSize: number,
     erasedFeather: number
   ) => void;
+  eraserUnsavedCount?: number;
+  eraserSavedLayerName?: string | null;
+  onSaveEraserEdits?: () => void;
+  onDiscardEraserEdits?: () => void;
   onLockedLayerAttempt?: (layerName: string) => void;
   isProcessing: boolean;
   processingLabel: string;
@@ -140,13 +170,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onToolModeChange,
   onSelectLayer,
   onSmartSelectClick,
+  onColorSelectClick,
+  onFreehandCropCreate,
   onManualBoxCreate,
   onUpdateLayerBox,
   activeSelectionMask,
   onSmartBrushCommit,
   onExtractSmartBrushSelection,
   onClearSmartBrushSelection,
+  brushSavedLayerName = null,
   onLayerEraseCommit,
+  eraserUnsavedCount = 0,
+  eraserSavedLayerName = null,
+  onSaveEraserEdits,
+  onDiscardEraserEdits,
   onLockedLayerAttempt,
   isProcessing,
   processingLabel,
@@ -161,6 +198,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [viewMode, setViewMode] = useState<'source' | 'isolated' | 'matte'>('source');
   const [showGrid, setShowGrid] = useState<boolean>(false);
   const [showBounds, setShowBounds] = useState<boolean>(true);
+  const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
+  const snapEnabledRef = useRef<boolean>(snapEnabled);
+  snapEnabledRef.current = snapEnabled;
   const [showMinimap, setShowMinimap] = useState<boolean>(true);
   const [zoomMenuOpen, setZoomMenuOpen] = useState<boolean>(false);
   const [hoveredLayerId, setHoveredLayerId] = useState<string | null>(null);
@@ -171,14 +211,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [brushMode, setBrushMode] = useState<'add' | 'subtract'>('add');
   const [brushSize, setBrushSize] = useState<number>(28);
   const [autoCompleteObject, setAutoCompleteObject] = useState<boolean>(true);
+  const [colorTolerance, setColorTolerance] = useState<number>(28);
+  const [colorContiguous, setColorContiguous] = useState<boolean>(true);
+  const [colorFillHoles, setColorFillHoles] = useState<boolean>(true);
+  const [freehandStripBg, setFreehandStripBg] = useState<boolean>(false);
+  const [freehandFeather, setFreehandFeather] = useState<number>(1);
   const [eraserSize, setEraserSize] = useState<number>(24);
   const [eraserFeather, setEraserFeather] = useState<number>(0);
   const [dimOtherLayers, setDimOtherLayers] = useState<boolean>(true);
   const [cursorImgPos, setCursorImgPos] = useState<{ x: number; y: number } | null>(null);
   const [livePointerCoords, setLivePointerCoords] = useState<{ x: number; y: number } | null>(null);
   const [isBrushDragging, setIsBrushDragging] = useState<boolean>(false);
+  const [isFreehandDragging, setIsFreehandDragging] = useState<boolean>(false);
   const [isErasingDragging, setIsErasingDragging] = useState<boolean>(false);
-  const [strokeDrawTick, setStrokeDrawTick] = useState<number>(0);
   const [spaceHeld, setSpaceHeld] = useState<boolean>(false);
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const [isMinimapDragging, setIsMinimapDragging] = useState<boolean>(false);
@@ -219,12 +264,40 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   } | null>(null);
 
   const brushStrokeRef = useRef<Array<{ x: number; y: number }>>([]);
+  const freehandStrokeRef = useRef<Array<{ x: number; y: number }>>([]);
   const eraseStrokeRef = useRef<{
     layerId: string;
     points: Array<{ x: number; y: number }>;
   } | null>(null);
+  const isBrushDraggingRef = useRef<boolean>(false);
+  const isFreehandDraggingRef = useRef<boolean>(false);
+  const isErasingDraggingRef = useRef<boolean>(false);
+  const cursorImgPosRef = useRef<{ x: number; y: number } | null>(null);
+  const strokeCleanupRef = useRef<(() => void) | null>(null);
+
+  const sourceAssetRef = useRef(sourceAsset);
+  sourceAssetRef.current = sourceAsset;
+  const activeSelectionMaskRef = useRef(activeSelectionMask);
+  activeSelectionMaskRef.current = activeSelectionMask;
+  const toolModeRef = useRef(toolMode);
+  toolModeRef.current = toolMode;
+  const brushModeRef = useRef(brushMode);
+  brushModeRef.current = brushMode;
+  const brushSizeRef = useRef(brushSize);
+  brushSizeRef.current = brushSize;
+  const autoCompleteObjectRef = useRef(autoCompleteObject);
+  autoCompleteObjectRef.current = autoCompleteObject;
+  const freehandStripBgRef = useRef(freehandStripBg);
+  freehandStripBgRef.current = freehandStripBg;
+  const freehandFeatherRef = useRef(freehandFeather);
+  freehandFeatherRef.current = freehandFeather;
+  const eraserSizeRef = useRef(eraserSize);
+  eraserSizeRef.current = eraserSize;
+  const eraserFeatherRef = useRef(eraserFeather);
+  eraserFeatherRef.current = eraserFeather;
 
   const latestCallbacksRef = useRef({
+    onFreehandCropCreate,
     onManualBoxCreate,
     onUpdateLayerBox,
     onSmartBrushCommit,
@@ -233,6 +306,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     onLayerEraseCommit,
   });
   latestCallbacksRef.current = {
+    onFreehandCropCreate,
     onManualBoxCreate,
     onUpdateLayerBox,
     onSmartBrushCommit,
@@ -246,12 +320,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const interactionRef = useRef(activeInteraction);
   interactionRef.current = activeInteraction;
 
-  // Automatically show the cutouts composite when switching to Eraser so
-  // erased pixels and parent-layer restoration are immediately visible.
+  // Automatically show the cutouts composite when switching into Eraser so
+  // erased pixels and parent-layer restoration are immediately visible,
+  // while still allowing manual switching back to Source/Matte afterwards.
+  const prevToolModeRef = useRef<CanvasToolMode>(toolMode);
   useEffect(() => {
-    if (toolMode === 'eraser' && viewMode === 'source') {
+    if (prevToolModeRef.current !== 'eraser' && toolMode === 'eraser' && viewMode === 'source') {
       setViewMode('isolated');
     }
+    prevToolModeRef.current = toolMode;
   }, [toolMode, viewMode]);
 
   useEffect(() => {
@@ -408,6 +485,487 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     return () => window.removeEventListener('pointerdown', onDown);
   }, [zoomMenuOpen]);
 
+  const computeImageCoords = useCallback(
+    (clientX: number, clientY: number): { x: number; y: number } => {
+      const el = stageRef.current;
+      const asset = sourceAssetRef.current;
+      if (!el || !asset) return { x: 0, y: 0 };
+      const rect = el.getBoundingClientRect();
+      const normX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      const normY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+      return {
+        x: Math.round(normX * asset.width),
+        y: Math.round(normY * asset.height),
+      };
+    },
+    []
+  );
+
+  const redrawMaskOverlay = useCallback(() => {
+    const canvas = maskCanvasRef.current;
+    const asset = sourceAssetRef.current;
+    if (!canvas || !asset) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const W = asset.width;
+    const H = asset.height;
+    ctx.clearRect(0, 0, W, H);
+
+    // 1. Render committed Smart Brush selection mask + crisp boundary contour
+    const activeMask = activeSelectionMaskRef.current;
+    if (activeMask) {
+      const { bbox } = activeMask;
+      const subMask = decodeMaskRegionIntoBox(activeMask, bbox);
+      if (subMask && bbox.width > 0 && bbox.height > 0) {
+        const imgData = ctx.createImageData(bbox.width, bbox.height);
+        const dst = imgData.data;
+        const bw = bbox.width;
+        const bh = bbox.height;
+
+        for (let y = 0; y < bh; y++) {
+          const row = y * bw;
+          for (let x = 0; x < bw; x++) {
+            const idx = row + x;
+            if (!subMask[idx]) continue;
+            const isEdge =
+              x === 0 ||
+              y === 0 ||
+              x === bw - 1 ||
+              y === bh - 1 ||
+              !subMask[idx - 1] ||
+              !subMask[idx + 1] ||
+              !subMask[idx - bw] ||
+              !subMask[idx + bw];
+            const p = idx * 4;
+            if (isEdge) {
+              dst[p] = 249;
+              dst[p + 1] = 115;
+              dst[p + 2] = 22;
+              dst[p + 3] = 235;
+            } else {
+              dst[p] = 251;
+              dst[p + 1] = 146;
+              dst[p + 2] = 60;
+              dst[p + 3] = 84;
+            }
+          }
+        }
+        ctx.putImageData(imgData, bbox.x, bbox.y);
+      }
+    }
+
+    // 2. Render live Smart Brush drag stroke (Subtract visibly cuts into active mask!)
+    if (isBrushDraggingRef.current && brushStrokeRef.current.length > 0) {
+      const pts = brushStrokeRef.current;
+      const currentBrushSize = brushSizeRef.current;
+      const uiScale = Math.max(1, W / 960);
+      const isSubtract = brushModeRef.current === 'subtract';
+
+      const traceStrokePath = () => {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        if (pts.length === 1) {
+          ctx.arc(pts[0].x, pts[0].y, currentBrushSize / 2, 0, Math.PI * 2);
+        } else {
+          for (let i = 1; i < pts.length; i++) {
+            ctx.lineTo(pts[i].x, pts[i].y);
+          }
+        }
+      };
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      if (isSubtract) {
+        // Punch out subtracted area from the orange mask preview so removal is immediately visible
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.lineWidth = currentBrushSize;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.88)';
+        traceStrokePath();
+        if (pts.length === 1) ctx.fill();
+        else ctx.stroke();
+        ctx.restore();
+
+        // Draw sky-blue subtract wash + dashed spine so removed path stands out clearly
+        ctx.lineWidth = currentBrushSize;
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.28)';
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.28)';
+        traceStrokePath();
+        if (pts.length === 1) ctx.fill();
+        else ctx.stroke();
+
+        if (pts.length > 1) {
+          ctx.setLineDash([6 * uiScale, 5 * uiScale]);
+          ctx.lineWidth = Math.max(2, 2.2 * uiScale);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.96)';
+          traceStrokePath();
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      } else {
+        ctx.lineWidth = currentBrushSize;
+        ctx.strokeStyle = 'rgba(249, 115, 22, 0.44)';
+        ctx.fillStyle = 'rgba(249, 115, 22, 0.44)';
+        traceStrokePath();
+        if (pts.length === 1) ctx.fill();
+        else ctx.stroke();
+
+        if (pts.length > 1) {
+          ctx.lineWidth = Math.max(2, 2.2 * uiScale);
+          ctx.strokeStyle = 'rgba(255, 237, 213, 0.95)';
+          traceStrokePath();
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 3. Render live Eraser drag stroke
+    if (
+      isErasingDraggingRef.current &&
+      eraseStrokeRef.current &&
+      eraseStrokeRef.current.points.length > 0
+    ) {
+      const pts = eraseStrokeRef.current.points;
+      const currentEraserSize = eraserSizeRef.current;
+      const uiScale = Math.max(1, W / 960);
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = currentEraserSize;
+      ctx.strokeStyle = 'rgba(244, 63, 94, 0.52)';
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.52)';
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      if (pts.length === 1) {
+        ctx.arc(pts[0].x, pts[0].y, currentEraserSize / 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([5 * uiScale, 4 * uiScale]);
+        ctx.lineWidth = Math.max(1.8, 2 * uiScale);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+    }
+
+    // 3b. Render live Freehand Lasso polygon stroke + auto-close guide + start anchor
+    if (isFreehandDraggingRef.current && freehandStrokeRef.current.length > 0) {
+      const pts = freehandStrokeRef.current;
+      const strokeScale = Math.max(1.5, W / 560);
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      if (pts.length >= 3) {
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(249, 115, 22, 0.2)';
+        ctx.fill();
+      }
+
+      // Solid active boundary
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      ctx.lineWidth = strokeScale;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = 'rgba(249, 115, 22, 0.96)';
+      ctx.stroke();
+
+      // Dashed closing line back to start point
+      if (pts.length >= 2) {
+        const last = pts[pts.length - 1];
+        ctx.beginPath();
+        ctx.setLineDash([strokeScale * 3, strokeScale * 2.5]);
+        ctx.moveTo(last.x, last.y);
+        ctx.lineTo(pts[0].x, pts[0].y);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.lineWidth = strokeScale * 0.9;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Start anchor dot
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, strokeScale * 2.4, 0, Math.PI * 2);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fill();
+      ctx.lineWidth = strokeScale * 0.9;
+      ctx.strokeStyle = '#F97316';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 4. Render unmistakable brush cursor preview ring with center +/- signifier & mode tag
+    const currentToolMode = toolModeRef.current;
+    const currentCursorPos = cursorImgPosRef.current;
+    if ((currentToolMode === 'smart-brush' || currentToolMode === 'eraser') && currentCursorPos) {
+      const uiScale = Math.max(1, W / 960);
+      const diameter =
+        currentToolMode === 'smart-brush' ? brushSizeRef.current : eraserSizeRef.current;
+      const radius = Math.max(4, diameter / 2);
+      const isEraser = currentToolMode === 'eraser';
+      const isSubtract = !isEraser && brushModeRef.current === 'subtract';
+      const primaryColor = isEraser
+        ? '#F43F5E'
+        : isSubtract
+        ? '#38BDF8'
+        : '#F97316';
+      const modeTag = isEraser ? '− ERASE' : isSubtract ? '− SUB' : '+ ADD';
+
+      ctx.save();
+      // Subtle interior wash to distinguish mode at a glance
+      ctx.fillStyle = isEraser
+        ? 'rgba(244, 63, 94, 0.12)'
+        : isSubtract
+        ? 'rgba(56, 189, 248, 0.14)'
+        : 'rgba(249, 115, 22, 0.12)';
+      ctx.beginPath();
+      ctx.arc(currentCursorPos.x, currentCursorPos.y, radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Outer color ring (dashed for Subtract / Erase, solid for Add)
+      ctx.lineWidth = Math.max(2, 1.8 * uiScale);
+      ctx.strokeStyle = primaryColor;
+      if (isSubtract || isEraser) {
+        ctx.setLineDash([4 * uiScale, 3 * uiScale]);
+      }
+      ctx.beginPath();
+      ctx.arc(currentCursorPos.x, currentCursorPos.y, radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // White inner hairline for contrast on dark backgrounds
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = Math.max(1, 0.9 * uiScale);
+      ctx.beginPath();
+      ctx.arc(currentCursorPos.x, currentCursorPos.y, Math.max(2, radius - 1.5 * uiScale), 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Center '+' or '−' glyph with dark shadow halo
+      const arm = Math.max(4, Math.min(radius * 0.55, 7 * uiScale));
+      const drawSymbol = (color: string, width: number) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(currentCursorPos.x - arm, currentCursorPos.y);
+        ctx.lineTo(currentCursorPos.x + arm, currentCursorPos.y);
+        if (!isSubtract && !isEraser) {
+          ctx.moveTo(currentCursorPos.x, currentCursorPos.y - arm);
+          ctx.lineTo(currentCursorPos.x, currentCursorPos.y + arm);
+        }
+        ctx.stroke();
+      };
+      drawSymbol('rgba(9, 10, 13, 0.85)', Math.max(3, 3.2 * uiScale));
+      drawSymbol('#FFFFFF', Math.max(1.5, 1.6 * uiScale));
+
+      // Floating mode badge next to cursor ring (clamped inside canvas bounds)
+      const fontSize = Math.round(10.5 * uiScale);
+      ctx.font = `700 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      const textWidth = ctx.measureText(modeTag).width;
+      const padX = 5 * uiScale;
+      const badgeW = textWidth + padX * 2;
+      const badgeH = fontSize + 6 * uiScale;
+      let badgeX = currentCursorPos.x + radius + 6 * uiScale;
+      let badgeY = currentCursorPos.y - radius - badgeH * 0.4;
+      if (badgeX + badgeW > W - 4) {
+        badgeX = currentCursorPos.x - radius - badgeW - 6 * uiScale;
+      }
+      if (badgeY < 4) {
+        badgeY = currentCursorPos.y + radius + 6 * uiScale;
+      }
+      if (badgeY + badgeH > H - 4) {
+        badgeY = H - badgeH - 4;
+      }
+
+      ctx.fillStyle = primaryColor;
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') {
+        ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 4 * uiScale);
+      } else {
+        ctx.rect(badgeX, badgeY, badgeW, badgeH);
+      }
+      ctx.fill();
+
+      ctx.fillStyle = isEraser ? '#FFFFFF' : '#090A0D';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(modeTag, badgeX + padX, badgeY + badgeH / 2 + 0.5);
+      ctx.restore();
+    }
+  }, []);
+
+  const cancelActiveStroke = useCallback(() => {
+    strokeCleanupRef.current?.();
+    strokeCleanupRef.current = null;
+    brushStrokeRef.current = [];
+    freehandStrokeRef.current = [];
+    eraseStrokeRef.current = null;
+    isBrushDraggingRef.current = false;
+    isFreehandDraggingRef.current = false;
+    isErasingDraggingRef.current = false;
+    setIsBrushDragging(false);
+    setIsFreehandDragging(false);
+    setIsErasingDragging(false);
+    redrawMaskOverlay();
+  }, [redrawMaskOverlay]);
+
+  const startStrokeListeners = useCallback(() => {
+    strokeCleanupRef.current?.();
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (strokeCleanupRef.current === cleanup) {
+        strokeCleanupRef.current = null;
+      }
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (isBrushDraggingRef.current) {
+        const pt = computeImageCoords(e.clientX, e.clientY);
+        const pts = brushStrokeRef.current;
+        const last = pts[pts.length - 1];
+        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 2) {
+          pts.push(pt);
+          cursorImgPosRef.current = pt;
+          setCursorImgPos(pt);
+          redrawMaskOverlay();
+        }
+        return;
+      }
+      if (isFreehandDraggingRef.current) {
+        const pt = computeImageCoords(e.clientX, e.clientY);
+        const pts = freehandStrokeRef.current;
+        const last = pts[pts.length - 1];
+        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 3) {
+          pts.push(pt);
+          setLivePointerCoords(pt);
+          redrawMaskOverlay();
+        }
+        return;
+      }
+      if (isErasingDraggingRef.current && eraseStrokeRef.current) {
+        const pt = computeImageCoords(e.clientX, e.clientY);
+        const pts = eraseStrokeRef.current.points;
+        const last = pts[pts.length - 1];
+        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 2) {
+          pts.push(pt);
+          cursorImgPosRef.current = pt;
+          setCursorImgPos(pt);
+          redrawMaskOverlay();
+        }
+      }
+    };
+
+    const onUp = (e: PointerEvent) => {
+      cleanup();
+
+      if (isBrushDraggingRef.current) {
+        const pts = [...brushStrokeRef.current];
+        brushStrokeRef.current = [];
+        isBrushDraggingRef.current = false;
+        setIsBrushDragging(false);
+        redrawMaskOverlay();
+        if (pts.length > 0) {
+          latestCallbacksRef.current.onSmartBrushCommit(
+            pts,
+            brushModeRef.current,
+            brushSizeRef.current,
+            autoCompleteObjectRef.current
+          );
+        }
+        return;
+      }
+
+      if (isFreehandDraggingRef.current) {
+        const endPt = computeImageCoords(e.clientX, e.clientY);
+        const raw = [...freehandStrokeRef.current, endPt];
+        freehandStrokeRef.current = [];
+        isFreehandDraggingRef.current = false;
+        setIsFreehandDragging(false);
+        redrawMaskOverlay();
+        const pts = simplifyPolygonPoints(raw, 2);
+        if (pts.length >= 3) {
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const p of pts) {
+            if (p.x < minX) minX = p.x;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.y > maxY) maxY = p.y;
+          }
+          if (maxX - minX >= 8 && maxY - minY >= 8) {
+            latestCallbacksRef.current.onFreehandCropCreate(pts, {
+              stripLocalBg: freehandStripBgRef.current,
+              feather: freehandFeatherRef.current,
+            });
+          }
+        }
+        return;
+      }
+
+      if (isErasingDraggingRef.current) {
+        const activeErase = eraseStrokeRef.current;
+        eraseStrokeRef.current = null;
+        isErasingDraggingRef.current = false;
+        setIsErasingDragging(false);
+        redrawMaskOverlay();
+        if (activeErase && activeErase.points.length > 0) {
+          latestCallbacksRef.current.onLayerEraseCommit(
+            activeErase.layerId,
+            activeErase.points,
+            eraserSizeRef.current,
+            eraserFeatherRef.current
+          );
+        }
+      }
+    };
+
+    const onCancel = () => {
+      cancelActiveStroke();
+    };
+
+    strokeCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+  }, [computeImageCoords, redrawMaskOverlay, cancelActiveStroke]);
+
+  // Cancel any in-progress stroke if toolMode or sourceAsset changes, or on unmount
+  useEffect(() => {
+    cancelActiveStroke();
+  }, [toolMode, sourceAsset?.id, cancelActiveStroke]);
+
+  useEffect(() => {
+    return () => {
+      strokeCleanupRef.current?.();
+      strokeCleanupRef.current = null;
+    };
+  }, []);
+
   // Spacebar hold for hand panning + canvas studio keyboard shortcuts
   useEffect(() => {
     const isTypingTarget = (target: HTMLElement | null) =>
@@ -430,9 +988,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         return;
       }
 
-      if (e.key === 'Escape' && zoomMenuOpen) {
-        setZoomMenuOpen(false);
-        return;
+      if (e.key === 'Escape') {
+        if (
+          isFreehandDraggingRef.current ||
+          isBrushDraggingRef.current ||
+          isErasingDraggingRef.current
+        ) {
+          e.preventDefault();
+          cancelActiveStroke();
+          return;
+        }
+        if (zoomMenuOpen) {
+          setZoomMenuOpen(false);
+          return;
+        }
       }
 
       const mod = e.ctrlKey || e.metaKey;
@@ -468,6 +1037,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       } else if (e.key.toLowerCase() === 'v') {
         e.preventDefault();
         onToolModeChange('inspect');
+      } else if (e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        onToolModeChange('color-select');
+      } else if (e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        onToolModeChange('freehand-crop');
       } else if (e.key.toLowerCase() === 'g') {
         e.preventDefault();
         setShowGrid((g) => !g);
@@ -483,6 +1058,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     };
     const onBlur = () => {
       setSpaceHeld(false);
+      if (
+        isFreehandDraggingRef.current ||
+        isBrushDraggingRef.current ||
+        isErasingDraggingRef.current
+      ) {
+        cancelActiveStroke();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -492,7 +1074,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [zoom, zoomMenuOpen, applyAnchoredZoom, handleFitToScreen, handleZoomToSelection, onToolModeChange]);
+  }, [
+    zoom,
+    zoomMenuOpen,
+    applyAnchoredZoom,
+    handleFitToScreen,
+    handleZoomToSelection,
+    onToolModeChange,
+    cancelActiveStroke,
+  ]);
 
   useEffect(() => {
     if (!isPanning) return;
@@ -576,17 +1166,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [toolMode, activeSelectionMask]);
 
-  const computeImageCoords = (clientX: number, clientY: number): { x: number; y: number } => {
-    const el = stageRef.current;
-    if (!el || !sourceAsset) return { x: 0, y: 0 };
-    const rect = el.getBoundingClientRect();
-    const normX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    const normY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
-    return {
-      x: Math.round(normX * sourceAsset.width),
-      y: Math.round(normY * sourceAsset.height),
-    };
-  };
 
   const computeUpdatedBox = (
     interaction: NonNullable<typeof activeInteraction>,
@@ -602,61 +1181,47 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const dx = Math.round((clientX - interaction.startClientX) * scaleX);
     const dy = Math.round((clientY - interaction.startClientY) * scaleY);
     const orig = interaction.origBox;
+    const snapThresholdPx = Math.max(4, Math.min(18, Math.round(7 * ((scaleX + scaleY) / 2))));
+    const snapDisabled = altKey || !snapEnabledRef.current;
+    const otherBoxes = layers
+      .filter((l) => l.visible && l.id !== interaction.id && !l.isParentBase)
+      .map((l) => l.bbox);
 
     if (interaction.kind === 'move') {
       const nx = Math.max(0, Math.min(sourceAsset.width - orig.width, orig.x + dx));
       const ny = Math.max(0, Math.min(sourceAsset.height - orig.height, orig.y + dy));
       const rawBox = { ...orig, x: nx, y: ny };
-      const otherBoxes = layers
-        .filter((l) => l.visible && l.id !== interaction.id && !l.isParentBase)
-        .map((l) => l.bbox);
       const snapped = computeSnapBox({
         box: rawBox,
         otherBoxes,
         canvasWidth: sourceAsset.width,
         canvasHeight: sourceAsset.height,
-        thresholdPx: 6,
-        disabled: altKey,
+        thresholdPx: snapThresholdPx,
+        disabled: snapDisabled,
       });
       return { box: snapped.snappedBox, guides: snapped.guides };
     }
 
-    const minSize = 12;
-    let left = orig.x;
-    let top = orig.y;
-    let right = orig.x + orig.width;
-    let bottom = orig.y + orig.height;
-    const handle = interaction.handle ?? 'se';
-
-    if (handle.includes('w')) {
-      left = Math.max(0, Math.min(right - minSize, orig.x + dx));
-    }
-    if (handle.includes('e')) {
-      right = Math.min(sourceAsset.width, Math.max(left + minSize, orig.x + orig.width + dx));
-    }
-    if (handle.includes('n')) {
-      top = Math.max(0, Math.min(bottom - minSize, orig.y + dy));
-    }
-    if (handle.includes('s')) {
-      bottom = Math.min(sourceAsset.height, Math.max(top + minSize, orig.y + orig.height + dy));
-    }
-
-    return {
-      box: {
-        x: left,
-        y: top,
-        width: Math.max(minSize, right - left),
-        height: Math.max(minSize, bottom - top),
-      },
-      guides: [],
-    };
+    const snappedResize = computeSnapResizeBox({
+      origBox: orig,
+      handle: interaction.handle ?? 'se',
+      dx,
+      dy,
+      minSize: 12,
+      otherBoxes,
+      canvasWidth: sourceAsset.width,
+      canvasHeight: sourceAsset.height,
+      thresholdPx: snapThresholdPx,
+      disabled: snapDisabled,
+    });
+    return { box: snappedResize.snappedBox, guides: snappedResize.guides };
   };
 
   const isDraggingMarquee = Boolean(dragStart);
   const isDraggingBox = Boolean(activeInteraction);
 
   useEffect(() => {
-    if (!isDraggingMarquee && !isDraggingBox && !isBrushDragging && !isErasingDragging) {
+    if (!isDraggingMarquee && !isDraggingBox) {
       return;
     }
 
@@ -669,28 +1234,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       }
       if (dragStartRef.current) {
         setDragCurrent(computeImageCoords(e.clientX, e.clientY));
-        return;
-      }
-      if (isBrushDragging) {
-        const pt = computeImageCoords(e.clientX, e.clientY);
-        const pts = brushStrokeRef.current;
-        const last = pts[pts.length - 1];
-        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 2) {
-          pts.push(pt);
-          setCursorImgPos(pt);
-          setStrokeDrawTick((t) => t + 1);
-        }
-        return;
-      }
-      if (isErasingDragging && eraseStrokeRef.current) {
-        const pt = computeImageCoords(e.clientX, e.clientY);
-        const pts = eraseStrokeRef.current.points;
-        const last = pts[pts.length - 1];
-        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 2) {
-          pts.push(pt);
-          setCursorImgPos(pt);
-          setStrokeDrawTick((t) => t + 1);
-        }
       }
     };
 
@@ -714,36 +1257,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         if (width >= 10 && height >= 10) {
           latestCallbacksRef.current.onManualBoxCreate({ x, y, width, height });
         }
-        return;
-      }
-      if (isBrushDragging) {
-        const pts = [...brushStrokeRef.current];
-        brushStrokeRef.current = [];
-        setIsBrushDragging(false);
-        setStrokeDrawTick((t) => t + 1);
-        if (pts.length > 0) {
-          latestCallbacksRef.current.onSmartBrushCommit(
-            pts,
-            brushMode,
-            brushSize,
-            autoCompleteObject
-          );
-        }
-        return;
-      }
-      if (isErasingDragging) {
-        const activeErase = eraseStrokeRef.current;
-        eraseStrokeRef.current = null;
-        setIsErasingDragging(false);
-        setStrokeDrawTick((t) => t + 1);
-        if (activeErase && activeErase.points.length > 0) {
-          latestCallbacksRef.current.onLayerEraseCommit(
-            activeErase.layerId,
-            activeErase.points,
-            eraserSize,
-            eraserFeather
-          );
-        }
       }
     };
 
@@ -755,141 +1268,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
     };
-  }, [
-    isDraggingMarquee,
-    isDraggingBox,
-    isBrushDragging,
-    isErasingDragging,
-    brushMode,
-    brushSize,
-    autoCompleteObject,
-    eraserSize,
-    eraserFeather,
-  ]);
+  }, [isDraggingMarquee, isDraggingBox, computeImageCoords]);
 
-  // Render Smart Brush active mask, live brush/eraser stroke preview, and brush cursor ring
+  // Keep Smart Brush mask overlay & brush cursor ring synced with React prop/state updates
   useEffect(() => {
-    const canvas = maskCanvasRef.current;
-    if (!canvas || !sourceAsset) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const W = sourceAsset.width;
-    const H = sourceAsset.height;
-    ctx.clearRect(0, 0, W, H);
-
-    // 1. Render committed Smart Brush selection mask + crisp boundary contour
-    if (activeSelectionMask) {
-      const { bbox } = activeSelectionMask;
-      const subMask = decodeMaskRegionIntoBox(activeSelectionMask, bbox);
-      if (subMask && bbox.width > 0 && bbox.height > 0) {
-        const imgData = ctx.createImageData(bbox.width, bbox.height);
-        const dst = imgData.data;
-        const bw = bbox.width;
-        const bh = bbox.height;
-
-        for (let y = 0; y < bh; y++) {
-          const row = y * bw;
-          for (let x = 0; x < bw; x++) {
-            const idx = row + x;
-            if (!subMask[idx]) continue;
-            const isEdge =
-              x === 0 ||
-              y === 0 ||
-              x === bw - 1 ||
-              y === bh - 1 ||
-              !subMask[idx - 1] ||
-              !subMask[idx + 1] ||
-              !subMask[idx - bw] ||
-              !subMask[idx + bw];
-            const p = idx * 4;
-            if (isEdge) {
-              dst[p] = 249;
-              dst[p + 1] = 115;
-              dst[p + 2] = 22;
-              dst[p + 3] = 235;
-            } else {
-              dst[p] = 251;
-              dst[p + 1] = 146;
-              dst[p + 2] = 60;
-              dst[p + 3] = 84;
-            }
-          }
-        }
-        ctx.putImageData(imgData, bbox.x, bbox.y);
-      }
-    }
-
-    // 2. Render live Smart Brush drag stroke
-    if (isBrushDragging && brushStrokeRef.current.length > 0) {
-      const pts = brushStrokeRef.current;
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = brushSize;
-      ctx.strokeStyle =
-        brushMode === 'add' ? 'rgba(249, 115, 22, 0.45)' : 'rgba(56, 189, 248, 0.5)';
-      ctx.fillStyle = ctx.strokeStyle;
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      if (pts.length === 1) {
-        ctx.arc(pts[0].x, pts[0].y, brushSize / 2, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        for (let i = 1; i < pts.length; i++) {
-          ctx.lineTo(pts[i].x, pts[i].y);
-        }
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // 3. Render live Eraser drag stroke
-    if (isErasingDragging && eraseStrokeRef.current && eraseStrokeRef.current.points.length > 0) {
-      const pts = eraseStrokeRef.current.points;
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = eraserSize;
-      ctx.strokeStyle = 'rgba(244, 63, 94, 0.55)';
-      ctx.fillStyle = 'rgba(244, 63, 94, 0.55)';
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      if (pts.length === 1) {
-        ctx.arc(pts[0].x, pts[0].y, eraserSize / 2, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        for (let i = 1; i < pts.length; i++) {
-          ctx.lineTo(pts[i].x, pts[i].y);
-        }
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // 4. Render circular brush cursor preview ring
-    if ((toolMode === 'smart-brush' || toolMode === 'eraser') && cursorImgPos) {
-      const diameter = toolMode === 'smart-brush' ? brushSize : eraserSize;
-      const radius = Math.max(2, diameter / 2);
-      ctx.save();
-      ctx.lineWidth = Math.max(1.5, W / 640);
-      ctx.strokeStyle =
-        toolMode === 'eraser'
-          ? 'rgba(244, 63, 94, 0.92)'
-          : brushMode === 'subtract'
-          ? 'rgba(56, 189, 248, 0.92)'
-          : 'rgba(249, 115, 22, 0.95)';
-      ctx.beginPath();
-      ctx.arc(cursorImgPos.x, cursorImgPos.y, radius, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
-      ctx.lineWidth = Math.max(1, W / 960);
-      ctx.beginPath();
-      ctx.arc(cursorImgPos.x, cursorImgPos.y, Math.max(1, radius - 1.5), 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-    }
+    redrawMaskOverlay();
   }, [
     sourceAsset,
     activeSelectionMask,
@@ -899,8 +1282,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     eraserSize,
     cursorImgPos,
     isBrushDragging,
+    isFreehandDragging,
     isErasingDragging,
-    strokeDrawTick,
+    redrawMaskOverlay,
   ]);
 
   if (!sourceAsset) {
@@ -963,12 +1347,36 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
+    if (toolMode === 'color-select') {
+      setClickPulse(pt);
+      setTimeout(() => setClickPulse(null), 650);
+      onColorSelectClick(pt.x, pt.y, {
+        tolerance: colorTolerance,
+        contiguous: colorContiguous,
+        fillHoles: colorFillHoles,
+      });
+      return;
+    }
+
+    if (toolMode === 'freehand-crop') {
+      e.preventDefault();
+      freehandStrokeRef.current = [pt];
+      isFreehandDraggingRef.current = true;
+      setIsFreehandDragging(true);
+      startStrokeListeners();
+      redrawMaskOverlay();
+      return;
+    }
+
     if (toolMode === 'smart-brush') {
       e.preventDefault();
       brushStrokeRef.current = [pt];
+      cursorImgPosRef.current = pt;
+      isBrushDraggingRef.current = true;
       setCursorImgPos(pt);
       setIsBrushDragging(true);
-      setStrokeDrawTick((t) => t + 1);
+      startStrokeListeners();
+      redrawMaskOverlay();
       return;
     }
 
@@ -995,9 +1403,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         return;
       }
       eraseStrokeRef.current = { layerId: targetLayer.id, points: [pt] };
+      cursorImgPosRef.current = pt;
+      isErasingDraggingRef.current = true;
       setCursorImgPos(pt);
       setIsErasingDragging(true);
-      setStrokeDrawTick((t) => t + 1);
+      startStrokeListeners();
+      redrawMaskOverlay();
       return;
     }
 
@@ -1038,6 +1449,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       ? 'Smart Select'
       : toolMode === 'smart-brush'
       ? 'Smart Brush'
+      : toolMode === 'color-select'
+      ? 'Color Select'
+      : toolMode === 'freehand-crop'
+      ? 'Freehand Crop'
       : toolMode === 'manual-crop'
       ? 'Box Crop'
       : toolMode === 'eraser'
@@ -1053,13 +1468,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       ? autoCompleteObject
         ? 'Brush any part of an object to automatically select the complete object with clean edges'
         : 'Paint locally to refine boundaries with +/-, then Extract Layer'
+      : toolMode === 'color-select'
+      ? colorContiguous
+        ? 'Click any colored region to select connected matching pixels'
+        : 'Click any color to extract all matching pixels across the entire image'
+      : toolMode === 'freehand-crop'
+      ? 'Draw freely around any complex shape or object — release to auto-close & crop'
       : toolMode === 'manual-crop'
       ? 'Drag across any region to crop a clean transparent cutout'
       : toolMode === 'eraser'
       ? 'Paint on the selected layer to erase pixels — removed parts automatically restore to the parent layer'
       : toolMode === 'pan'
       ? 'Drag canvas to pan · Ctrl/Cmd+Wheel or +/- to zoom · F to fit'
-      : 'Drag a box to reposition or pull handles to resize';
+      : snapEnabled
+      ? 'Drag a box or resize handle to align with Smart Snap (hold Alt to bypass)'
+      : 'Drag a box to reposition or pull handles to resize (Smart Snap off)';
 
   const stageSize = computeStagePixelSize(
     sourceAsset.width,
@@ -1079,8 +1502,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           type="button"
           onClick={onToggleLeft}
           aria-expanded={leftOpen}
-          aria-label={leftOpen ? 'Hide layers sidebar' : 'Show layers sidebar'}
-          title={leftOpen ? 'Hide layers sidebar' : 'Show layers sidebar'}
+          aria-label={leftOpen ? 'Hide Layers & Scan sidebar' : 'Show Layers & Scan sidebar'}
+          title={leftOpen ? 'Hide Layers & Scan sidebar' : 'Show Layers & Scan sidebar'}
           className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
             leftOpen
               ? 'bg-zinc-200/80 text-zinc-900 dark:bg-white/[0.08] dark:text-zinc-100'
@@ -1099,7 +1522,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 type="button"
                 onClick={() => onToolModeChange('smart-select')}
                 aria-label="Smart Select tool"
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                title="Smart Select"
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   toolMode === 'smart-select'
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
@@ -1113,7 +1537,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 type="button"
                 onClick={() => onToolModeChange('smart-brush')}
                 aria-label="Smart Brush Selection tool"
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                title="Smart Brush"
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   toolMode === 'smart-brush'
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
@@ -1125,9 +1550,38 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => onToolModeChange('color-select')}
+                aria-label="Color Select tool"
+                title="Color Select (C)"
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  toolMode === 'color-select'
+                    ? 'bg-orange-500 text-zinc-950 font-semibold'
+                    : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
+                }`}
+              >
+                <Pipette className="w-3.5 h-3.5" />
+                <span>Color</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onToolModeChange('freehand-crop')}
+                aria-label="Freehand Crop tool"
+                title="Freehand Lasso Crop (L)"
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  toolMode === 'freehand-crop'
+                    ? 'bg-orange-500 text-zinc-950 font-semibold'
+                    : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
+                }`}
+              >
+                <Lasso className="w-3.5 h-3.5" />
+                <span>Freehand</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => onToolModeChange('manual-crop')}
                 aria-label="Box Crop tool"
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                title="Box Crop"
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   toolMode === 'manual-crop'
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
@@ -1141,7 +1595,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 type="button"
                 onClick={() => onToolModeChange('eraser')}
                 aria-label="Layer Eraser tool"
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                title="Layer Eraser"
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   toolMode === 'eraser'
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
@@ -1155,7 +1610,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 onClick={() => onToolModeChange('inspect')}
                 aria-label="Inspect and Move Layers tool"
                 title="Select & Move (V)"
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   toolMode === 'inspect'
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
@@ -1170,7 +1625,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 onClick={() => onToolModeChange('pan')}
                 aria-label="Pan canvas tool"
                 title="Hand / Pan (H or hold Space)"
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] xl:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   toolMode === 'pan'
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
@@ -1270,34 +1725,200 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         </button>
       </div>
 
-      {/* Contextual Brush / Eraser Options Strip */}
-      {toolMode === 'smart-brush' && (
-        <div className="px-4 py-1.5 border-b border-zinc-200 dark:border-white/[0.06] bg-zinc-50 dark:bg-[#0C0E13] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+      {toolMode === 'color-select' && (
+        <div
+          data-testid="color-select-options"
+          className="px-4 py-1.5 border-b border-zinc-200 dark:border-white/[0.06] bg-zinc-50 dark:bg-[#0C0E13] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0"
+        >
           <div className="flex items-center gap-3 flex-wrap">
-            <div className="flex items-center gap-0.5 p-0.5 bg-zinc-200/70 dark:bg-[#151820] rounded-md">
+            <div
+              role="group"
+              aria-label="Color select scope"
+              className="flex items-center gap-0.5 p-0.5 bg-zinc-200/70 dark:bg-[#151820] rounded-md"
+            >
               <button
                 type="button"
-                onClick={() => setBrushMode('add')}
+                onClick={() => setColorContiguous(true)}
+                aria-pressed={colorContiguous}
                 className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  brushMode === 'add'
+                  colorContiguous
                     ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
                 }`}
               >
-                + Add
+                Contiguous
               </button>
               <button
                 type="button"
-                onClick={() => setBrushMode('subtract')}
+                onClick={() => setColorContiguous(false)}
+                aria-pressed={!colorContiguous}
                 className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  brushMode === 'subtract'
-                    ? 'bg-sky-500 text-zinc-950 font-semibold'
+                  !colorContiguous
+                    ? 'bg-orange-500 text-zinc-950 font-semibold'
                     : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
                 }`}
               >
-                − Subtract
+                Global Range
               </button>
             </div>
+
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="color-select-tolerance"
+                className="text-[11px] text-zinc-600 dark:text-zinc-400 whitespace-nowrap"
+              >
+                Tolerance
+              </label>
+              <input
+                id="color-select-tolerance"
+                type="range"
+                min={6}
+                max={90}
+                step={2}
+                value={colorTolerance}
+                onChange={(e) => setColorTolerance(Number(e.target.value))}
+                className="w-24 accent-orange-500 cursor-pointer"
+              />
+              <span className="font-mono text-[11px] text-zinc-700 dark:text-zinc-300 w-7 tabular-nums">
+                {colorTolerance}
+              </span>
+            </div>
+
+            <label className="flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={colorFillHoles}
+                onChange={(e) => setColorFillHoles(e.target.checked)}
+                className="accent-orange-500 rounded cursor-pointer"
+              />
+              Fill Holes
+            </label>
+          </div>
+
+          <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+            Click any colored area on the image to extract matching pixels immediately
+          </span>
+        </div>
+      )}
+
+      {toolMode === 'freehand-crop' && (
+        <div
+          data-testid="freehand-crop-options"
+          className="px-4 py-1.5 border-b border-zinc-200 dark:border-white/[0.06] bg-zinc-50 dark:bg-[#0C0E13] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0"
+        >
+          <div className="flex items-center gap-3 flex-wrap">
+            <div
+              role="group"
+              aria-label="Freehand crop edge mode"
+              className="flex items-center gap-0.5 p-0.5 bg-zinc-200/70 dark:bg-[#151820] rounded-md"
+            >
+              <button
+                type="button"
+                onClick={() => setFreehandStripBg(false)}
+                aria-pressed={!freehandStripBg}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  !freehandStripBg
+                    ? 'bg-orange-500 text-zinc-950 font-semibold'
+                    : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
+                }`}
+              >
+                Exact Cutout
+              </button>
+              <button
+                type="button"
+                onClick={() => setFreehandStripBg(true)}
+                aria-pressed={freehandStripBg}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  freehandStripBg
+                    ? 'bg-orange-500 text-zinc-950 font-semibold'
+                    : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
+                }`}
+              >
+                Strip Local BG
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="freehand-edge-feather"
+                className="text-[11px] text-zinc-600 dark:text-zinc-400 whitespace-nowrap"
+              >
+                Edge Feather
+              </label>
+              <input
+                id="freehand-edge-feather"
+                type="range"
+                min={0}
+                max={3}
+                step={1}
+                value={freehandFeather}
+                onChange={(e) => setFreehandFeather(Number(e.target.value))}
+                className="w-16 accent-orange-500 cursor-pointer"
+              />
+              <span className="font-mono text-[11px] text-zinc-700 dark:text-zinc-300 w-7 tabular-nums">
+                {freehandFeather}px
+              </span>
+            </div>
+          </div>
+
+          <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+            Drag around any complex shape — release to auto-close &amp; crop (Esc cancels)
+          </span>
+        </div>
+      )}
+
+      {/* Contextual Brush / Eraser Options Strip */}
+      {toolMode === 'smart-brush' && (
+        <div
+          data-testid="smart-brush-options"
+          className="px-4 py-1.5 border-b border-zinc-200 dark:border-white/[0.06] bg-zinc-50 dark:bg-[#0C0E13] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0"
+        >
+          <div className="flex items-center gap-3 flex-wrap">
+            <div
+              role="group"
+              aria-label="Smart Brush paint mode"
+              className="flex items-center gap-0.5 p-0.5 bg-zinc-200/70 dark:bg-[#151820] rounded-md"
+            >
+              <button
+                type="button"
+                data-testid="brush-mode-add"
+                aria-pressed={brushMode === 'add'}
+                onClick={() => setBrushMode('add')}
+                className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  brushMode === 'add'
+                    ? 'bg-orange-500 text-zinc-950 font-semibold shadow-xs'
+                    : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
+                }`}
+              >
+                <Plus className="w-3 h-3" />
+                <span>Add</span>
+              </button>
+              <button
+                type="button"
+                data-testid="brush-mode-subtract"
+                aria-pressed={brushMode === 'subtract'}
+                onClick={() => setBrushMode('subtract')}
+                className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  brushMode === 'subtract'
+                    ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
+                    : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
+                }`}
+              >
+                <Minus className="w-3 h-3" />
+                <span>Subtract</span>
+              </button>
+            </div>
+
+            <span
+              data-testid="brush-active-mode-badge"
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold whitespace-nowrap ${
+                brushMode === 'add'
+                  ? 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/30'
+                  : 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30'
+              }`}
+            >
+              {brushMode === 'add' ? '+ ADDING TO SELECTION' : '− SUBTRACTING FROM SELECTION'}
+            </span>
 
             <div className="flex items-center gap-2">
               <label
@@ -1314,7 +1935,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 step={2}
                 value={brushSize}
                 onChange={(e) => setBrushSize(Number(e.target.value))}
-                className="w-24 accent-orange-500 cursor-pointer"
+                className={`w-24 cursor-pointer ${
+                  brushMode === 'subtract' ? 'accent-sky-500' : 'accent-orange-500'
+                }`}
               />
               <span className="font-mono text-[11px] text-zinc-700 dark:text-zinc-300 w-9 tabular-nums">
                 {brushSize}px
@@ -1332,9 +1955,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             </label>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
             {activeSelectionMask ? (
               <>
+                <span
+                  data-testid="smart-brush-unsaved-badge"
+                  className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] font-medium whitespace-nowrap tabular-nums"
+                >
+                  Unsaved selection ({activeSelectionMask.bbox.width}×{activeSelectionMask.bbox.height})
+                </span>
+                <button
+                  type="button"
+                  onClick={onUndo}
+                  disabled={!canUndo}
+                  className="px-2 py-1 rounded-md border border-zinc-200 dark:border-white/[0.08] bg-white hover:bg-zinc-100 dark:bg-[#151820] dark:hover:bg-[#1E222D] disabled:opacity-40 text-zinc-700 dark:text-zinc-200 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+                >
+                  Undo
+                </button>
                 <button
                   type="button"
                   onClick={onClearSmartBrushSelection}
@@ -1344,17 +1981,29 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-testid="save-smart-brush-btn"
                   onClick={onExtractSmartBrushSelection}
-                  className="px-2.5 py-1 rounded-md bg-orange-500 hover:bg-orange-400 text-zinc-950 text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-orange-500 hover:bg-orange-400 text-zinc-950 text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer shadow-xs"
                 >
-                  Extract Layer
+                  <Save className="w-3.5 h-3.5" />
+                  Save Brush Layer
                 </button>
               </>
+            ) : brushSavedLayerName ? (
+              <span
+                data-testid="smart-brush-saved-badge"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold whitespace-nowrap"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Saved &ldquo;{brushSavedLayerName}&rdquo;
+              </span>
             ) : (
               <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                {autoCompleteObject
-                  ? 'Brush any small part of an object to cover and select the whole object'
-                  : 'Paint locally to adjust selection boundaries'}
+                {brushMode === 'add'
+                  ? autoCompleteObject
+                    ? 'Paint with + Add on an object, refine with − Subtract, then Save Brush Layer'
+                    : 'Paint locally with + Add, trim with − Subtract, then Save Brush Layer'
+                  : 'Paint over orange selection to subtract pixels, then Save Brush Layer'}
               </span>
             )}
           </div>
@@ -1362,12 +2011,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       )}
 
       {toolMode === 'eraser' && (
-        <div className="px-4 py-1.5 border-b border-zinc-200 dark:border-white/[0.06] bg-zinc-50 dark:bg-[#0C0E13] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+        <div
+          data-testid="eraser-options"
+          className="px-4 py-1.5 border-b border-zinc-200 dark:border-white/[0.06] bg-zinc-50 dark:bg-[#0C0E13] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0"
+        >
           <div className="flex items-center gap-3 flex-wrap">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px] font-mono font-semibold whitespace-nowrap">
+              − ERASE BRUSH
+            </span>
+
             <span className="text-[11px] text-zinc-600 dark:text-zinc-300">
               {selectedLayer ? (
                 <>
-                  Erasing:{' '}
+                  Target:{' '}
                   <strong className="font-semibold text-zinc-900 dark:text-white">
                     {selectedLayer.name}
                   </strong>
@@ -1384,7 +2040,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 htmlFor="layer-eraser-size"
                 className="text-[11px] text-zinc-600 dark:text-zinc-400 whitespace-nowrap"
               >
-                Eraser Size
+                Size
               </label>
               <input
                 id="layer-eraser-size"
@@ -1394,7 +2050,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 step={2}
                 value={eraserSize}
                 onChange={(e) => setEraserSize(Number(e.target.value))}
-                className="w-24 accent-rose-500 cursor-pointer"
+                className="w-20 accent-rose-500 cursor-pointer"
               />
               <span className="font-mono text-[11px] text-zinc-700 dark:text-zinc-300 w-9 tabular-nums">
                 {eraserSize}px
@@ -1422,17 +2078,74 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 {eraserFeather}px
               </span>
             </div>
+
+            <label className="flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={dimOtherLayers}
+                onChange={(e) => setDimOtherLayers(e.target.checked)}
+                className="accent-orange-500 rounded cursor-pointer"
+              />
+              Dim others
+            </label>
           </div>
 
-          <label className="flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={dimOtherLayers}
-              onChange={(e) => setDimOtherLayers(e.target.checked)}
-              className="accent-orange-500 rounded cursor-pointer"
-            />
-            Dim other layers
-          </label>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {eraserUnsavedCount > 0 ? (
+              <span
+                data-testid="eraser-unsaved-badge"
+                className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] font-medium whitespace-nowrap tabular-nums"
+              >
+                Unsaved ({eraserUnsavedCount} stroke{eraserUnsavedCount === 1 ? '' : 's'})
+              </span>
+            ) : eraserSavedLayerName ? (
+              <span
+                data-testid="eraser-saved-badge"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold whitespace-nowrap"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Saved &ldquo;{eraserSavedLayerName}&rdquo;
+              </span>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={!canUndo}
+              className="px-2 py-1 rounded-md border border-zinc-200 dark:border-white/[0.08] bg-white hover:bg-zinc-100 dark:bg-[#151820] dark:hover:bg-[#1E222D] disabled:opacity-40 text-zinc-700 dark:text-zinc-200 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+            >
+              Undo
+            </button>
+
+            {eraserUnsavedCount > 0 && onDiscardEraserEdits && (
+              <button
+                type="button"
+                data-testid="discard-eraser-btn"
+                onClick={onDiscardEraserEdits}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-200 dark:border-white/[0.08] bg-white hover:bg-rose-50 dark:bg-[#151820] dark:hover:bg-rose-950/40 text-zinc-700 hover:text-rose-700 dark:text-zinc-200 dark:hover:text-rose-300 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Discard
+              </button>
+            )}
+
+            {onSaveEraserEdits && (
+              <button
+                type="button"
+                data-testid="save-eraser-btn"
+                disabled={eraserUnsavedCount === 0 && !selectedLayer}
+                onClick={onSaveEraserEdits}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                  eraserUnsavedCount > 0
+                    ? 'bg-orange-500 hover:bg-orange-400 text-zinc-950 shadow-xs'
+                    : 'bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                }`}
+              >
+                <Save className="w-3.5 h-3.5" />
+                {eraserUnsavedCount > 0 ? 'Save Eraser Edits' : 'Save'}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1484,10 +2197,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 const coords = computeImageCoords(e.clientX, e.clientY);
                 setLivePointerCoords(coords);
                 if (toolMode === 'smart-brush' || toolMode === 'eraser') {
+                  cursorImgPosRef.current = coords;
                   setCursorImgPos(coords);
                 }
               }}
               onPointerLeave={() => {
+                cursorImgPosRef.current = null;
                 setCursorImgPos(null);
                 setLivePointerCoords(null);
               }}
@@ -1500,7 +2215,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   ? 'grab'
                   : toolMode === 'smart-brush' || toolMode === 'eraser'
                   ? 'none'
-                  : toolMode === 'smart-select' || toolMode === 'manual-crop'
+                  : toolMode === 'smart-select' ||
+                    toolMode === 'manual-crop' ||
+                    toolMode === 'color-select' ||
+                    toolMode === 'freehand-crop'
                   ? 'crosshair'
                   : activeInteraction?.kind === 'move'
                   ? 'grabbing'
@@ -1696,21 +2414,196 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             );
           })}
 
-          {/* Smart Snap Alignment Guides */}
-          {snapGuides.map((g, idx) =>
-            g.axis === 'x' ? (
-              <div
-                key={`gx-${idx}-${g.pos}`}
-                style={{ left: `${(g.pos / sourceAsset.width) * 100}%` }}
-                className="absolute top-0 bottom-0 w-px bg-orange-500/90 pointer-events-none z-50"
-              />
-            ) : (
-              <div
-                key={`gy-${idx}-${g.pos}`}
-                style={{ top: `${(g.pos / sourceAsset.height) * 100}%` }}
-                className="absolute left-0 right-0 h-px bg-orange-500/90 pointer-events-none z-50"
-              />
-            )
+          {/* Precision Snap Alignment Guides (Center-to-Center, Edge-to-Edge, Canvas Center) */}
+          {snapGuides.length > 0 && (
+            <div
+              data-testid="canvas-snap-guides"
+              aria-hidden="true"
+              className="absolute inset-0 pointer-events-none z-[60]"
+            >
+              {snapGuides.map((g, idx) => {
+                const isCanvasCenter = g.kind === 'canvas-center';
+                const isLayerCenter = g.kind === 'layer-center';
+                const lineColor = isCanvasCenter ? '#38BDF8' : '#F97316';
+                const badgeClass = isCanvasCenter
+                  ? 'bg-sky-400 text-zinc-950'
+                  : 'bg-orange-500 text-zinc-950';
+
+                if (g.axis === 'x') {
+                  const leftPct = (g.pos / sourceAsset.width) * 100;
+                  const topPct = (g.spanStart / sourceAsset.height) * 100;
+                  const heightPct = Math.max(0.5, ((g.spanEnd - g.spanStart) / sourceAsset.height) * 100);
+                  const midYPct = Math.max(8, Math.min(92, topPct + heightPct / 2));
+                  const placeLeft = leftPct > 84;
+
+                  return (
+                    <React.Fragment key={`gx-${idx}-${g.pos}`}>
+                      {/* Full-canvas axis hairline */}
+                      <div
+                        style={{
+                          left: `${leftPct}%`,
+                          borderLeft: `1px dashed ${lineColor}`,
+                          opacity: 0.32,
+                        }}
+                        className="absolute top-0 bottom-0 -translate-x-1/2"
+                      />
+                      {/* Primary aligned span line */}
+                      <div
+                        data-testid="snap-guide-x"
+                        data-snap-kind={g.kind}
+                        style={{
+                          left: `${leftPct}%`,
+                          top: `${topPct}%`,
+                          height: `${heightPct}%`,
+                          backgroundColor: lineColor,
+                          boxShadow: isCanvasCenter
+                            ? '0 0 6px rgba(56, 189, 248, 0.55)'
+                            : '0 0 6px rgba(249, 115, 22, 0.45)',
+                        }}
+                        className="absolute w-[1.5px] -translate-x-1/2"
+                      />
+                      {/* Span end-ticks */}
+                      {!isCanvasCenter && (
+                        <>
+                          <div
+                            style={{
+                              left: `${leftPct}%`,
+                              top: `${topPct}%`,
+                              backgroundColor: lineColor,
+                            }}
+                            className="absolute w-2.5 h-[1.5px] -translate-x-1/2 -translate-y-1/2"
+                          />
+                          <div
+                            style={{
+                              left: `${leftPct}%`,
+                              top: `${topPct + heightPct}%`,
+                              backgroundColor: lineColor,
+                            }}
+                            className="absolute w-2.5 h-[1.5px] -translate-x-1/2 -translate-y-1/2"
+                          />
+                        </>
+                      )}
+                      {/* Anchor markers on aligned layers */}
+                      {g.anchors.map((a, aIdx) => (
+                        <div
+                          key={`ax-${idx}-${aIdx}`}
+                          style={{
+                            left: `${(a.x / sourceAsset.width) * 100}%`,
+                            top: `${(a.y / sourceAsset.height) * 100}%`,
+                            borderColor: lineColor,
+                          }}
+                          className={`absolute -translate-x-1/2 -translate-y-1/2 bg-white dark:bg-zinc-950 border-[1.5px] ${
+                            isLayerCenter || isCanvasCenter
+                              ? 'w-2 h-2 rotate-45'
+                              : 'w-1.5 h-1.5 rounded-full'
+                          }`}
+                        />
+                      ))}
+                      {/* Alignment readout badge */}
+                      <div
+                        style={{
+                          left: `${leftPct}%`,
+                          top: isCanvasCenter ? '10px' : `${midYPct}%`,
+                        }}
+                        className={`absolute ${
+                          isCanvasCenter ? '' : '-translate-y-1/2'
+                        } ${
+                          placeLeft ? '-translate-x-full -ml-2' : 'ml-2'
+                        } px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold whitespace-nowrap shadow-md ${badgeClass}`}
+                      >
+                        {g.label}
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+
+                const topPct = (g.pos / sourceAsset.height) * 100;
+                const leftPct = (g.spanStart / sourceAsset.width) * 100;
+                const widthPct = Math.max(0.5, ((g.spanEnd - g.spanStart) / sourceAsset.width) * 100);
+                const midXPct = Math.max(10, Math.min(90, leftPct + widthPct / 2));
+                const placeAbove = topPct > 86;
+
+                return (
+                  <React.Fragment key={`gy-${idx}-${g.pos}`}>
+                    {/* Full-canvas axis hairline */}
+                    <div
+                      style={{
+                        top: `${topPct}%`,
+                        borderTop: `1px dashed ${lineColor}`,
+                        opacity: 0.32,
+                      }}
+                      className="absolute left-0 right-0 -translate-y-1/2"
+                    />
+                    {/* Primary aligned span line */}
+                    <div
+                      data-testid="snap-guide-y"
+                      data-snap-kind={g.kind}
+                      style={{
+                        top: `${topPct}%`,
+                        left: `${leftPct}%`,
+                        width: `${widthPct}%`,
+                        backgroundColor: lineColor,
+                        boxShadow: isCanvasCenter
+                          ? '0 0 6px rgba(56, 189, 248, 0.55)'
+                          : '0 0 6px rgba(249, 115, 22, 0.45)',
+                      }}
+                      className="absolute h-[1.5px] -translate-y-1/2"
+                    />
+                    {/* Span end-ticks */}
+                    {!isCanvasCenter && (
+                      <>
+                        <div
+                          style={{
+                            top: `${topPct}%`,
+                            left: `${leftPct}%`,
+                            backgroundColor: lineColor,
+                          }}
+                          className="absolute h-2.5 w-[1.5px] -translate-x-1/2 -translate-y-1/2"
+                        />
+                        <div
+                          style={{
+                            top: `${topPct}%`,
+                            left: `${leftPct + widthPct}%`,
+                            backgroundColor: lineColor,
+                          }}
+                          className="absolute h-2.5 w-[1.5px] -translate-x-1/2 -translate-y-1/2"
+                        />
+                      </>
+                    )}
+                    {/* Anchor markers on aligned layers */}
+                    {g.anchors.map((a, aIdx) => (
+                      <div
+                        key={`ay-${idx}-${aIdx}`}
+                        style={{
+                          left: `${(a.x / sourceAsset.width) * 100}%`,
+                          top: `${(a.y / sourceAsset.height) * 100}%`,
+                          borderColor: lineColor,
+                        }}
+                        className={`absolute -translate-x-1/2 -translate-y-1/2 bg-white dark:bg-zinc-950 border-[1.5px] ${
+                          isLayerCenter || isCanvasCenter
+                            ? 'w-2 h-2 rotate-45'
+                            : 'w-1.5 h-1.5 rounded-full'
+                        }`}
+                      />
+                    ))}
+                    {/* Alignment readout badge */}
+                    <div
+                      style={{
+                        top: `${topPct}%`,
+                        left: isCanvasCenter ? '10px' : `${midXPct}%`,
+                      }}
+                      className={`absolute ${
+                        isCanvasCenter ? '' : '-translate-x-1/2'
+                      } ${
+                        placeAbove ? '-translate-y-full -mt-2' : 'mt-2'
+                      } px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold whitespace-nowrap shadow-md ${badgeClass}`}
+                    >
+                      {g.label}
+                    </div>
+                  </React.Fragment>
+                );
+              })}
+            </div>
           )}
 
           {/* Smart Brush Selection Mask & Live Stroke/Cursor Overlay */}
@@ -1930,6 +2823,30 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               }`}
             >
               <Scan className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSnapEnabled((prev) => {
+                  const next = !prev;
+                  if (!next) setSnapGuides([]);
+                  return next;
+                });
+              }}
+              aria-label="Toggle smart snap guides"
+              aria-pressed={snapEnabled}
+              title={
+                snapEnabled
+                  ? 'Smart Snap Guides: On (hold Alt while dragging to bypass)'
+                  : 'Smart Snap Guides: Off'
+              }
+              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                snapEnabled
+                  ? 'bg-orange-500/15 text-orange-600 dark:text-orange-400'
+                  : 'text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              <Magnet className="w-3.5 h-3.5" />
             </button>
 
             <div

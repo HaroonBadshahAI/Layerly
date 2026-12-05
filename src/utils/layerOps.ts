@@ -1,4 +1,10 @@
-import type { LayerMaskRegion, PersistedLayer, PixelBox } from '../types/layers';
+import type {
+  LayerCategory,
+  LayerMaskRegion,
+  PersistedLayer,
+  PixelBox,
+  ScanFilterMode,
+} from '../types/layers';
 import {
   createMaskRegionFromSubMask,
   decodeMaskRegionIntoBox,
@@ -135,3 +141,87 @@ export function filterLayersByName<T extends { name: string }>(
   return layers.filter((layer) => layer.name.toLowerCase().includes(normalized));
 }
 
+export interface CategoryLayerCounts {
+  all: number;
+  'ui-element': number;
+  shape: number;
+  object: number;
+}
+
+/**
+ * Counts separated layers by category so All / UI / Shape / Object tabs display live totals.
+ */
+export function countLayersByCategory<T extends { category: LayerCategory }>(
+  layers: readonly T[]
+): CategoryLayerCounts {
+  const counts: CategoryLayerCounts = {
+    all: layers.length,
+    'ui-element': 0,
+    shape: 0,
+    object: 0,
+  };
+  for (const layer of layers) {
+    if (layer.category === 'ui-element') counts['ui-element']++;
+    else if (layer.category === 'shape') counts.shape++;
+    else if (layer.category === 'object') counts.object++;
+  }
+  return counts;
+}
+
+/**
+ * Filters layers by both active category tab (All / UI / Shape / Object) and search query.
+ */
+export function filterLayersByCategoryAndName<T extends { name: string; category: LayerCategory }>(
+  layers: readonly T[],
+  categoryFilter: ScanFilterMode,
+  query: string
+): T[] {
+  const byCategory =
+    categoryFilter === 'all'
+      ? layers
+      : layers.filter((layer) => layer.category === categoryFilter);
+  return filterLayersByName(byCategory, query);
+}
+
+/**
+ * Reorders layers visually from a top-down Layers panel drop (highest zIndex at top,
+ * lowest zIndex = 1 at bottom) and reassigns contiguous zIndex values (1..N) across
+ * the full stack while preserving non-filtered layer ordering.
+ */
+export function reorderLayersByDrop<T extends { id: string; zIndex: number }>(
+  layers: readonly T[],
+  draggedId: string,
+  targetId: string,
+  position: 'above' | 'below'
+): T[] {
+  if (!draggedId || !targetId || draggedId === targetId || layers.length < 2) {
+    return [...layers];
+  }
+
+  const topDown = [...layers].sort((a, b) => b.zIndex - a.zIndex);
+  const fromIdx = topDown.findIndex((l) => l.id === draggedId);
+  const initialTargetIdx = topDown.findIndex((l) => l.id === targetId);
+  if (fromIdx < 0 || initialTargetIdx < 0) {
+    return [...layers];
+  }
+
+  const [moved] = topDown.splice(fromIdx, 1);
+  const targetIdxAfterRemoval = topDown.findIndex((l) => l.id === targetId);
+  if (targetIdxAfterRemoval < 0) {
+    return [...layers];
+  }
+
+  const insertIdx =
+    position === 'above' ? targetIdxAfterRemoval : targetIdxAfterRemoval + 1;
+  topDown.splice(insertIdx, 0, moved);
+
+  const total = topDown.length;
+  const updated = topDown.map((layer, idx) => ({
+    ...layer,
+    zIndex: total - idx,
+  }));
+
+  const prevZById = new Map(layers.map((l) => [l.id, l.zIndex]));
+  const changed = updated.some((l) => prevZById.get(l.id) !== l.zIndex);
+  return changed ? updated : [...layers];
+}

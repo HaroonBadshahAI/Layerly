@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMergedLayerRecord, duplicateLayerRecord, filterLayersByName } from './layerOps';
+import {
+  buildMergedLayerRecord,
+  duplicateLayerRecord,
+  filterLayersByName,
+  reorderLayersByDrop,
+} from './layerOps';
 import { createMaskRegionFromFullMask, decodeMaskRegionIntoBox } from './layerMasks';
 import type { PersistedLayer } from '../types/layers';
 
@@ -146,3 +151,58 @@ test('filterLayersByName filters case-insensitively and handles whitespace and n
   assert.deepEqual(filterLayersByName(layers, 'nonexistent'), []);
 });
 
+test('reorderLayersByDrop moves layers above/below targets and normalizes zIndex across the stack', () => {
+  const layers = [
+    makeSampleLayer('a', 'Bottom Layer', { x: 0, y: 0, width: 10, height: 10 }, 1),
+    makeSampleLayer('b', 'Middle Layer', { x: 0, y: 0, width: 10, height: 10 }, 2),
+    makeSampleLayer('c', 'Upper Layer', { x: 0, y: 0, width: 10, height: 10 }, 3),
+    makeSampleLayer('d', 'Top Layer', { x: 0, y: 0, width: 10, height: 10 }, 4),
+  ];
+
+  // Top-down order initially: d(4), c(3), b(2), a(1)
+  // Drop Bottom ('a') ABOVE Top ('d') -> top-down: a(4), d(3), c(2), b(1)
+  const movedAboveTop = reorderLayersByDrop(layers, 'a', 'd', 'above');
+  assert.deepEqual(
+    [...movedAboveTop].sort((x, y) => y.zIndex - x.zIndex).map((l) => [l.id, l.zIndex]),
+    [
+      ['a', 4],
+      ['d', 3],
+      ['c', 2],
+      ['b', 1],
+    ]
+  );
+
+  // Drop Top ('d') BELOW Middle ('b') -> top-down: c(4), b(3), d(2), a(1)
+  const movedBelowMid = reorderLayersByDrop(layers, 'd', 'b', 'below');
+  assert.deepEqual(
+    [...movedBelowMid].sort((x, y) => y.zIndex - x.zIndex).map((l) => [l.id, l.zIndex]),
+    [
+      ['c', 4],
+      ['b', 3],
+      ['d', 2],
+      ['a', 1],
+    ]
+  );
+
+  // Drop Middle ('b') ABOVE Upper ('c') -> top-down: d(4), b(3), c(2), a(1)
+  const movedUpOne = reorderLayersByDrop(layers, 'b', 'c', 'above');
+  assert.deepEqual(
+    [...movedUpOne].sort((x, y) => y.zIndex - x.zIndex).map((l) => [l.id, l.zIndex]),
+    [
+      ['d', 4],
+      ['b', 3],
+      ['c', 2],
+      ['a', 1],
+    ]
+  );
+
+  // Self-drop or unknown IDs preserve existing stack
+  assert.deepEqual(
+    reorderLayersByDrop(layers, 'b', 'b', 'above').map((l) => [l.id, l.zIndex]),
+    layers.map((l) => [l.id, l.zIndex])
+  );
+  assert.deepEqual(
+    reorderLayersByDrop(layers, 'missing', 'b', 'above').map((l) => [l.id, l.zIndex]),
+    layers.map((l) => [l.id, l.zIndex])
+  );
+});
